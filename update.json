@@ -1,6 +1,6 @@
 {
-  "versionCode": 2,
-  "versionName": "1.1",
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.1/WA-Companion.apk",
-  "notes": "Bouton de mise à jour, export et import de la mémoire locale."
+    "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.2/WA-Companion.apk",
+    "notes": "Sauvegarde et restauration automatiques de la m\u00e9moire locale, t\u00e9l\u00e9chargement de la mise \u00e0 jour int\u00e9gr\u00e9 \u00e0 l'application et correction du bouton d'import.",
+    "versionCode": 3,
+    "versionName": "1.2"
 }
