@@ -1,6 +1,6 @@
 {
-  "versionCode": 4,
-  "versionName": "1.3",
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.3/WA-Companion.apk",
-  "notes": "Import automatique des anciens messages : copie ton ancienne sauvegarde, rouvre WA Companion et accepte l'import proposé. Nouvel import depuis un fichier."
+  "versionCode": 5,
+  "versionName": "1.4",
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.4/WA-Companion.apk",
+  "notes": "Vraie conversation : le retour Android revient à la liste, les nouveaux messages apparaissent en direct dans la conversation ouverte, le clavier reste ouvert après une réponse, la recherche et la position sont conservées, et la rotation ne perd plus ton écran."
 }
