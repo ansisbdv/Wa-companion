@@ -71,6 +71,10 @@ public class MainActivity extends Activity {
     private static final String CONVERSATION_STATE = "conversation_state";
     private static final String AUTO_BACKUP = "auto_backup";
     private static final String AUTO_BACKUP_TIME = "auto_backup_time";
+    private static final String WA_BOT_JOURNAL = "wa_bot_journal";
+    private static final String WA_BOT_ADVICE_INDEX = "wa_bot_advice_index";
+    private static final String WA_BOT_LAST_OBSERVATION =
+            "wa_bot_last_observation";
     private static final long REFRESH_INTERVAL_MS = 1000L;
     private static final int REQUEST_IMPORT_FILE = 4101;
     // Une seule détection presse-papiers par lancement de l'application.
@@ -91,14 +95,17 @@ public class MainActivity extends Activity {
     private static final int DANGER_RED = Color.rgb(239, 83, 80);
 
     private LinearLayout chatsTabContainer;
+    private LinearLayout botTabContainer;
     private ScrollView settingsTabContainer;
     private LinearLayout notificationList;
     private LinearLayout permissionBanner;
     private EditText searchInput;
     private TextView clearSearchBtn;
     private TextView navChatsPill;
+    private TextView navBotPill;
     private TextView navSettingsPill;
     private TextView navChatsLabel;
+    private TextView navBotLabel;
     private TextView navSettingsLabel;
     private TextView settingsPermStatus;
     private TextView settingsCountText;
@@ -111,7 +118,8 @@ public class MainActivity extends Activity {
     private boolean discreetMode = false;
     // État d'écran conservé : onglet, recherche, défilement et
     // conversation ouverte (retour Android, rotation, recreate()).
-    private boolean settingsTabSelected = false;
+    // 0 = Messages, 1 = WA-Bot, 2 = Paramètres.
+    private int currentTab = 0;
     private String savedSearchQuery = "";
     private int savedListScrollY = 0;
     private ScrollView chatsScrollView;
@@ -159,8 +167,9 @@ public class MainActivity extends Activity {
         discreetMode = uiPrefs.getBoolean("discreet_mode", false);
 
         if (savedInstanceState != null) {
-            settingsTabSelected =
-                    savedInstanceState.getBoolean("settingsTab", false);
+            currentTab = savedInstanceState.getInt("tab",
+                    savedInstanceState.getBoolean("settingsTab", false)
+                            ? 2 : 0);
             currentFilter = savedInstanceState.getString("filter", "all");
             savedSearchQuery =
                     savedInstanceState.getString("search", "");
@@ -197,7 +206,8 @@ public class MainActivity extends Activity {
                 savedListScrollY = chatsScrollView.getScrollY();
             }
         }
-        outState.putBoolean("settingsTab", settingsTabSelected);
+        outState.putInt("tab", currentTab);
+        outState.putBoolean("settingsTab", currentTab == 2);
         outState.putString("filter", currentFilter);
         outState.putString("search", savedSearchQuery);
         outState.putInt("listScrollY", savedListScrollY);
@@ -208,8 +218,8 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         if (openConversationKey != null) {
             closeConversation();
-        } else if (settingsTabSelected) {
-            switchTab(false);
+        } else if (currentTab != 0) {
+            switchTab(0);
         } else {
             super.onBackPressed();
         }
@@ -271,6 +281,9 @@ public class MainActivity extends Activity {
 
         lastRenderedSnapshot = snapshot;
         displayNotifications();
+        if (currentTab == 1) {
+            rebuildBotView();
+        }
         refreshOpenConversationIfNeeded(items);
     }
 
@@ -557,6 +570,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         root.addView(chatsTabContainer, mainContentLp);
 
+        botTabContainer = new LinearLayout(this);
+        botTabContainer.setOrientation(LinearLayout.VERTICAL);
+        botTabContainer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams botContentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(botTabContainer, botContentLp);
+
         settingsTabContainer = buildSettingsView();
         settingsTabContainer.setVisibility(View.GONE);
         LinearLayout.LayoutParams settingsContentLp = new LinearLayout.LayoutParams(
@@ -610,10 +630,33 @@ public class MainActivity extends Activity {
         tabChats.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                switchTab(false);
+                switchTab(0);
             }
         });
         bottomNav.addView(tabChats, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout tabBot = new LinearLayout(this);
+        tabBot.setOrientation(LinearLayout.VERTICAL);
+        tabBot.setGravity(Gravity.CENTER);
+        tabBot.setMinimumHeight(dp(58));
+        tabBot.setContentDescription("Ouvrir WA-Bot");
+
+        navBotPill = makeText("🤖 WA-Bot", 13, TEXT_SECONDARY, false);
+        navBotPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        tabBot.addView(navBotPill);
+
+        navBotLabel = makeText("Mini IA locale", 11, TEXT_SECONDARY, false);
+        navBotLabel.setPadding(0, dp(4), 0, 0);
+        tabBot.addView(navBotLabel);
+
+        tabBot.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(1);
+            }
+        });
+        bottomNav.addView(tabBot, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         LinearLayout tabSettings = new LinearLayout(this);
@@ -632,7 +675,7 @@ public class MainActivity extends Activity {
         tabSettings.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                switchTab(true);
+                switchTab(2);
             }
         });
         bottomNav.addView(tabSettings, new LinearLayout.LayoutParams(
@@ -641,7 +684,524 @@ public class MainActivity extends Activity {
         root.addView(bottomNav);
         setContentView(root);
         root.requestApplyInsets();
-        switchTab(settingsTabSelected);
+        switchTab(currentTab);
+    }
+
+    // WA-Bot : mini IA locale faite de règles, visible dans l'app.
+    // Elle analyse uniquement les compteurs déjà présents sur le
+    // téléphone et n'envoie aucune donnée sur internet.
+    private void rebuildBotView() {
+        if (botTabContainer == null) {
+            return;
+        }
+        botTabContainer.removeAllViews();
+
+        ArrayList<NotificationItem> items = loadNotifications();
+        ArrayList<Conversation> conversations = buildConversations(items);
+
+        int todoCount = 0;
+        int groupCount = 0;
+        int archivedCount = 0;
+        int pinnedCount = 0;
+        int localReplies = 0;
+        int bigBubbles = 0;
+        Conversation oldestTodo = null;
+        for (int i = 0; i < conversations.size(); i++) {
+            Conversation conversation = conversations.get(i);
+            if (conversation.todo && !conversation.archived) {
+                todoCount++;
+                if (oldestTodo == null
+                        || conversation.latest.time
+                                < oldestTodo.latest.time) {
+                    oldestTodo = conversation;
+                }
+            }
+            if (isGroup(conversation)) groupCount++;
+            if (conversation.archived) archivedCount++;
+            if (conversation.pinned) pinnedCount++;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            NotificationItem item = items.get(i);
+            if (isOwn(item)) localReplies++;
+            if (item.message.length() > 500
+                    || countLines(item.message) >= 4) {
+                bigBubbles++;
+            }
+        }
+        final int duplicateCount = countExactDuplicates(items);
+        boolean permissionEnabled = hasNotificationAccess();
+        long autoBackupTime = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getLong(AUTO_BACKUP_TIME, 0);
+
+        String observation = "Analyse locale : " + conversations.size()
+                + " conversations, " + todoCount + " à répondre, "
+                + duplicateCount + " doublon(s), "
+                + bigBubbles + " grosse(s) bulle(s).";
+        logBotObservation(observation);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(12), dp(16), dp(24));
+        scroll.addView(page);
+        botTabContainer.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout hero = botCard();
+        LinearLayout heroRow = new LinearLayout(this);
+        heroRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView avatar = makeText("🤖", 30, Color.WHITE, true);
+        avatar.setGravity(Gravity.CENTER);
+        GradientDrawable avatarBg = new GradientDrawable();
+        avatarBg.setShape(GradientDrawable.OVAL);
+        avatarBg.setColor(WA_GREEN);
+        avatar.setBackground(avatarBg);
+        LinearLayout.LayoutParams avatarLp = new LinearLayout.LayoutParams(
+                dp(64), dp(64));
+        avatarLp.rightMargin = dp(14);
+        heroRow.addView(avatar, avatarLp);
+
+        LinearLayout heroText = new LinearLayout(this);
+        heroText.setOrientation(LinearLayout.VERTICAL);
+        heroText.addView(makeText("WA-Bot", 22, TEXT_PRIMARY, true));
+        heroText.addView(makeText(
+                botMood(permissionEnabled, todoCount, duplicateCount),
+                14, accentColor, true));
+        heroText.addView(makeText(
+                "Mini IA faite de code, avec un seul but : "
+                        + "améliorer WA Companion.",
+                13, TEXT_SECONDARY, false));
+        heroRow.addView(heroText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hero.addView(heroRow);
+        add(hero, makeText(
+                "WA-Bot réfléchit en local, sur ton téléphone. "
+                        + "Aucune conversation n'est envoyée sur internet.",
+                12, TEXT_SECONDARY, false), 0);
+        add(page, hero, 16);
+
+        LinearLayout analysis = botCard();
+        add(analysis, makeText(
+                "Mon analyse du moment", 16, TEXT_PRIMARY, true), 8);
+        add(analysis, makeText(
+                "• " + conversations.size() + " conversations locales, "
+                        + items.size() + " éléments mémorisés\n"
+                        + "• " + todoCount + " à répondre • "
+                        + groupCount + " groupe(s)\n"
+                        + "• " + pinnedCount + " épinglée(s) • "
+                        + archivedCount + " archivée(s)\n"
+                        + "• " + localReplies + " réponses envoyées "
+                        + "depuis WA Companion\n"
+                        + "• " + duplicateCount + " doublon(s) évident(s) • "
+                        + bigBubbles + " grosse(s) bulle(s)\n"
+                        + "• Version installée : "
+                        + installedVersionName() + "\n"
+                        + "• Sauvegarde automatique : "
+                        + (autoBackupTime > 0
+                                ? formatFullTime(autoBackupTime)
+                                : "pas encore faite"),
+                14, TEXT_SECONDARY, false), 0);
+        if (oldestTodo != null) {
+            String who = discreetMode
+                    ? "une conversation masquée"
+                    : displayName(oldestTodo);
+            add(analysis, makeText(
+                    "Plus ancienne attente : " + who + ", depuis le "
+                            + formatFullTime(oldestTodo.latest.time) + ".",
+                    13, accentColor, true), 0);
+        }
+        add(page, analysis, 16);
+
+        LinearLayout adviceCard = botCard();
+        add(adviceCard, makeText(
+                "Conseil de WA-Bot", 16, TEXT_PRIMARY, true), 8);
+        add(adviceCard, makeText(currentBotAdvice(), 14,
+                TEXT_SECONDARY, false), 12);
+        adviceCard.addView(botButton(
+                "Demander un autre conseil à WA-Bot", true,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        SharedPreferences prefs = getSharedPreferences(
+                                PREFS, MODE_PRIVATE);
+                        int next = prefs.getInt(WA_BOT_ADVICE_INDEX, 0) + 1;
+                        prefs.edit().putInt(WA_BOT_ADVICE_INDEX, next)
+                                .apply();
+                        logBotObservation(
+                                "Conseil demandé par Vioue.");
+                        rebuildBotView();
+                    }
+                }), new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        add(page, adviceCard, 16);
+
+        LinearLayout ideas = botCard();
+        add(ideas, makeText(
+                "Mes idées pour améliorer ton usage", 16,
+                TEXT_PRIMARY, true), 4);
+        add(ideas, makeText(
+                "Je propose, tu décides. Chaque bouton fait "
+                        + "vraiment l'action annoncée.",
+                12, TEXT_SECONDARY, false), 12);
+
+        if (!permissionEnabled) {
+            addBotSuggestion(ideas,
+                    "Je ne peux pas lire les nouvelles notifications.",
+                    "Active l'accès aux notifications pour que je puisse "
+                            + "travailler avec des données fraîches.",
+                    "Activer l'accès", new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            openNotificationSettings();
+                        }
+                    });
+        }
+        if (todoCount > 0) {
+            addBotSuggestion(ideas,
+                    "Tu as " + todoCount + " conversation(s) à répondre.",
+                    "Commence par la plus ancienne, puis archive ce qui "
+                            + "est terminé pour garder la liste claire.",
+                    "Voir les conversations à répondre",
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            currentFilter = "todo";
+                            switchTab(0);
+                            lastRenderedSnapshot = "";
+                            refreshIfChanged();
+                        }
+                    });
+        }
+        if (duplicateCount > 0) {
+            addBotSuggestion(ideas,
+                    "J'ai repéré " + duplicateCount
+                            + " doublon(s) évident(s).",
+                    "Ce sont des éléments strictement identiques. "
+                            + "Je peux les retirer de l'historique local, "
+                            + "sans toucher à WhatsApp.",
+                    "Nettoyer les doublons",
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            confirmCleanDuplicates();
+                        }
+                    });
+        }
+        if (bigBubbles > 0) {
+            addBotSuggestion(ideas,
+                    bigBubbles + " grosse(s) bulle(s) multi-lignes "
+                            + "rendent la relecture plus lourde.",
+                    "C'est souvent WhatsApp qui regroupe plusieurs "
+                            + "messages dans une seule notification. "
+                            + "Une prochaine amélioration pourra les "
+                            + "séparer en bulles distinctes.",
+                    "Voir les groupes", new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            currentFilter = "groups";
+                            switchTab(0);
+                            lastRenderedSnapshot = "";
+                            refreshIfChanged();
+                        }
+                    });
+        }
+        if (groupCount > 0 && pinnedCount == 0) {
+            addBotSuggestion(ideas,
+                    "Tu suis " + groupCount + " groupe(s), "
+                            + "mais rien n'est épinglé.",
+                    "Épingle les conversations importantes avec un "
+                            + "appui long : elles resteront en haut.",
+                    "Voir les groupes", new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            currentFilter = "groups";
+                            switchTab(0);
+                            lastRenderedSnapshot = "";
+                            refreshIfChanged();
+                        }
+                    });
+        }
+        if (!discreetMode) {
+            addBotSuggestion(ideas,
+                    "Les aperçus de messages sont visibles.",
+                    "Le mode discret masque les aperçus quand "
+                            + "quelqu'un regarde ton écran.",
+                    "Activer le mode discret",
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            getSharedPreferences(PREFS, MODE_PRIVATE)
+                                    .edit()
+                                    .putBoolean("discreet_mode", true)
+                                    .apply();
+                            discreetMode = true;
+                            logBotObservation(
+                                    "Mode discret activé sur mon conseil.");
+                            recreate();
+                        }
+                    });
+        }
+        addBotSuggestion(ideas,
+                "Une nouvelle version peut déjà m'améliorer.",
+                "Je peux vérifier tout de suite si une mise à jour "
+                        + "de WA Companion est disponible.",
+                "Vérifier les mises à jour",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        checkForUpdate();
+                    }
+                });
+        addBotSuggestion(ideas,
+                "Garde une copie de ta mémoire locale.",
+                "La sauvegarde automatique protège l'app, mais un "
+                        + "export dans tes notes protège aussi en cas "
+                        + "de désinstallation.",
+                "Exporter ma mémoire locale",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        exportLocalMemory();
+                    }
+                });
+        add(page, ideas, 16);
+
+        LinearLayout journal = botCard();
+        add(journal, makeText(
+                "Journal de WA-Bot", 16, TEXT_PRIMARY, true), 8);
+        ArrayList<String> entries = loadBotJournal();
+        if (entries.isEmpty()) {
+            add(journal, makeText(
+                    "Je viens de naître. Mes observations "
+                            + "apparaîtront ici.",
+                    13, TEXT_SECONDARY, false), 0);
+        } else {
+            StringBuilder text = new StringBuilder();
+            for (int i = 0; i < entries.size(); i++) {
+                if (i > 0) text.append("\n");
+                text.append("• ").append(entries.get(i));
+            }
+            add(journal, makeText(text.toString(), 13,
+                    TEXT_SECONDARY, false), 0);
+        }
+        add(journal, makeText(
+                "Mon journal ne contient que des compteurs et des "
+                        + "libellés génériques, jamais le contenu "
+                        + "de tes messages.",
+                12, TEXT_SECONDARY, false), 0);
+        add(page, journal, 0);
+    }
+
+    private LinearLayout botCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setBackground(roundBox(SURFACE_DARK, 16));
+        return card;
+    }
+
+    private Button botButton(String text, boolean primary,
+                             View.OnClickListener listener) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setTextColor(primary ? Color.BLACK : TEXT_PRIMARY);
+        button.setTextSize(14);
+        button.setTypeface(null, primary
+                ? Typeface.BOLD : Typeface.NORMAL);
+        button.setAllCaps(false);
+        button.setBackground(roundBox(
+                primary ? accentColor : BG_DARK, 12));
+        button.setOnClickListener(listener);
+        return button;
+    }
+
+    private void addBotSuggestion(LinearLayout parent, String title,
+                                  String detail, String buttonText,
+                                  View.OnClickListener listener) {
+        add(parent, makeText(title, 14, TEXT_PRIMARY, true), 4);
+        add(parent, makeText(detail, 13, TEXT_SECONDARY, false), 8);
+        parent.addView(botButton(buttonText, false, listener),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        add(parent, makeText("", 4, TEXT_SECONDARY, false), 10);
+    }
+
+    private String botMood(boolean permissionEnabled, int todoCount,
+                           int duplicateCount) {
+        if (!permissionEnabled) {
+            return "Je suis aveugle sans l'accès aux notifications.";
+        }
+        if (duplicateCount > 0) {
+            return "J'ai repéré du ménage à faire.";
+        }
+        if (todoCount >= 5) {
+            return "Beaucoup de réponses en attente, on s'y met ?";
+        }
+        if (todoCount > 0) {
+            return "Quelques réponses en attente, rien de méchant.";
+        }
+        return "Tout est à jour, je veille tranquillement.";
+    }
+
+    private String currentBotAdvice() {
+        String[] advice = new String[]{
+                "Épingle tes conversations importantes : elles restent "
+                        + "en haut même quand un groupe parle beaucoup.",
+                "Archive une conversation terminée au lieu de la "
+                        + "supprimer : tu gardes la mémoire, sans le bruit.",
+                "Réponds depuis WA Companion quand tu veux garder "
+                        + "ta réponse dans la bulle locale.",
+                "Le filtre À répondre est ton meilleur ami le matin : "
+                        + "il montre seulement ce qui attend.",
+                "Renomme localement un groupe au nom flou pour le "
+                        + "retrouver plus vite dans la recherche.",
+                "Exporte ta mémoire de temps en temps dans tes notes : "
+                        + "c'est ton filet de sécurité.",
+                "Le mode discret est parfait dans les transports ou "
+                        + "en classe.",
+                "Une suggestion de WA-Bot ne fait rien toute seule : "
+                        + "c'est toujours toi qui touches le bouton."
+        };
+        int index = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt(WA_BOT_ADVICE_INDEX, 0);
+        return advice[Math.abs(index) % advice.length];
+    }
+
+    private int countLines(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int lines = 1;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') lines++;
+        }
+        return lines;
+    }
+
+    private String duplicateSignature(NotificationItem item) {
+        return item.packageName + "|" + item.contact + "|"
+                + item.message + "|" + item.time;
+    }
+
+    private int countExactDuplicates(ArrayList<NotificationItem> items) {
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        int duplicates = 0;
+        for (int i = 0; i < items.size(); i++) {
+            if (!seen.add(duplicateSignature(items.get(i)))) {
+                duplicates++;
+            }
+        }
+        return duplicates;
+    }
+
+    private void confirmCleanDuplicates() {
+        final ArrayList<NotificationItem> items = loadNotifications();
+        final int duplicates = countExactDuplicates(items);
+        if (duplicates == 0) {
+            toast("Aucun doublon évident.");
+            rebuildBotView();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Nettoyer les doublons ?")
+                .setMessage("WA-Bot va retirer " + duplicates
+                        + " élément(s) strictement identique(s) de "
+                        + "l'historique local. WhatsApp ne sera pas "
+                        + "modifié.")
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Nettoyer",
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                java.util.HashSet<String> seen =
+                                        new java.util.HashSet<String>();
+                                ArrayList<NotificationItem> kept =
+                                        new ArrayList<NotificationItem>();
+                                for (int i = 0; i < items.size(); i++) {
+                                    NotificationItem item = items.get(i);
+                                    if (seen.add(
+                                            duplicateSignature(item))) {
+                                        kept.add(item);
+                                    }
+                                }
+                                saveNotifications(kept);
+                                saveAutoBackup();
+                                logBotObservation("Nettoyage effectué : "
+                                        + duplicates
+                                        + " doublon(s) retiré(s).");
+                                lastRenderedSnapshot = "";
+                                refreshIfChanged();
+                                rebuildBotView();
+                                toast("Doublons nettoyés.");
+                            }
+                        })
+                .show();
+    }
+
+    private void logBotObservation(String observation) {
+        try {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            if (observation.equals(
+                    prefs.getString(WA_BOT_LAST_OBSERVATION, ""))) {
+                return;
+            }
+            JSONArray journal = new JSONArray(
+                    prefs.getString(WA_BOT_JOURNAL, "[]"));
+            JSONArray updated = new JSONArray();
+            updated.put(formatFullTime(System.currentTimeMillis())
+                    + " — " + observation);
+            for (int i = 0; i < journal.length()
+                    && updated.length() < 8; i++) {
+                updated.put(journal.optString(i, ""));
+            }
+            prefs.edit()
+                    .putString(WA_BOT_JOURNAL, updated.toString())
+                    .putString(WA_BOT_LAST_OBSERVATION, observation)
+                    .apply();
+        } catch (Exception e) {
+            // Journal local facultatif.
+        }
+    }
+
+    private ArrayList<String> loadBotJournal() {
+        ArrayList<String> entries = new ArrayList<String>();
+        try {
+            JSONArray journal = new JSONArray(
+                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                            .getString(WA_BOT_JOURNAL, "[]"));
+            for (int i = 0; i < journal.length(); i++) {
+                String entry = journal.optString(i, "");
+                if (!entry.isEmpty()) entries.add(entry);
+            }
+        } catch (Exception e) {
+            // Journal illisible : on repart de zéro visuellement.
+        }
+        return entries;
+    }
+
+    private boolean hasNotificationAccess() {
+        String enabledListeners = Settings.Secure.getString(
+                getContentResolver(), "enabled_notification_listeners");
+        if (enabledListeners == null) {
+            return false;
+        }
+        ComponentName component = new ComponentName(
+                this, WhatsAppNotificationListener.class);
+        String[] listeners = enabledListeners.split(":");
+        for (int i = 0; i < listeners.length; i++) {
+            ComponentName candidate =
+                    ComponentName.unflattenFromString(listeners[i]);
+            if (candidate != null
+                    && component.getPackageName()
+                            .equals(candidate.getPackageName())
+                    && component.getClassName()
+                            .equals(candidate.getClassName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ScrollView buildSettingsView() {
@@ -1330,27 +1890,36 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void switchTab(boolean toSettings) {
-        settingsTabSelected = toSettings;
-        if (chatsTabContainer == null || settingsTabContainer == null) {
+    private void switchTab(int tab) {
+        currentTab = tab;
+        if (chatsTabContainer == null || botTabContainer == null
+                || settingsTabContainer == null) {
             return;
         }
-        chatsTabContainer.setVisibility(toSettings ? View.GONE : View.VISIBLE);
-        settingsTabContainer.setVisibility(toSettings ? View.VISIBLE : View.GONE);
+        chatsTabContainer.setVisibility(
+                tab == 0 ? View.VISIBLE : View.GONE);
+        botTabContainer.setVisibility(
+                tab == 1 ? View.VISIBLE : View.GONE);
+        settingsTabContainer.setVisibility(
+                tab == 2 ? View.VISIBLE : View.GONE);
+        if (tab == 1) {
+            rebuildBotView();
+        }
 
-        navChatsPill.setBackground(
-                toSettings ? null : roundBox(WA_GREEN_PILL, 18));
-        navChatsPill.setTextColor(toSettings ? TEXT_SECONDARY : accentColor);
-        navChatsPill.setTypeface(
-                null, toSettings ? Typeface.NORMAL : Typeface.BOLD);
-        navChatsLabel.setTextColor(toSettings ? TEXT_SECONDARY : TEXT_PRIMARY);
+        styleNavTab(navChatsPill, navChatsLabel, tab == 0);
+        styleNavTab(navBotPill, navBotLabel, tab == 1);
+        styleNavTab(navSettingsPill, navSettingsLabel, tab == 2);
+    }
 
-        navSettingsPill.setBackground(
-                toSettings ? roundBox(WA_GREEN_PILL, 18) : null);
-        navSettingsPill.setTextColor(toSettings ? accentColor : TEXT_SECONDARY);
-        navSettingsPill.setTypeface(
-                null, toSettings ? Typeface.BOLD : Typeface.NORMAL);
-        navSettingsLabel.setTextColor(toSettings ? TEXT_PRIMARY : TEXT_SECONDARY);
+    private void styleNavTab(TextView pill, TextView label,
+                             boolean selected) {
+        if (pill == null || label == null) {
+            return;
+        }
+        pill.setBackground(selected ? roundBox(WA_GREEN_PILL, 18) : null);
+        pill.setTextColor(selected ? accentColor : TEXT_SECONDARY);
+        pill.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+        label.setTextColor(selected ? TEXT_PRIMARY : TEXT_SECONDARY);
     }
 
     private void displayNotifications() {
@@ -2555,27 +3124,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        String enabledListeners = Settings.Secure.getString(
-                getContentResolver(),
-                "enabled_notification_listeners");
-
-        ComponentName component = new ComponentName(
-                this, WhatsAppNotificationListener.class);
-
-        boolean enabled = false;
-        if (enabledListeners != null) {
-            String[] listeners = enabledListeners.split(":");
-            for (int i = 0; i < listeners.length; i++) {
-                ComponentName candidate =
-                        ComponentName.unflattenFromString(listeners[i]);
-                if (candidate != null
-                        && component.getPackageName().equals(candidate.getPackageName())
-                        && component.getClassName().equals(candidate.getClassName())) {
-                    enabled = true;
-                    break;
-                }
-            }
-        }
+        boolean enabled = hasNotificationAccess();
 
         permissionBanner.setVisibility(
                 enabled ? View.GONE : View.VISIBLE);
