@@ -44,15 +44,77 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
 
     private static final Map<String, ReplyAction> ACTIVE_REPLIES =
             new HashMap<String, ReplyAction>();
+    // Action de réponse par conversation (package|contact), en
+    // plus de la clé de notification : après un envoi, WhatsApp
+    // met à jour ou remplace la notification et la clé peut
+    // changer, mais le PendingIntent de réponse rapide reste
+    // réutilisable, comme depuis la notification Android.
+    // Mémoire uniquement, jamais stocké sur le disque.
+    private static final Map<String, ReplyAction> CONVERSATION_REPLIES =
+            new HashMap<String, ReplyAction>();
+    // contentIntent par conversation, pour rouvrir directement la
+    // bonne discussion dans WhatsApp (« Continuer dans WhatsApp »).
+    // Mémoire uniquement, expiré et plafonné comme les réponses.
+    private static final Map<String, PendingIntent> CONTENT_INTENTS =
+            new HashMap<String, PendingIntent>();
+    private static final Map<String, Long> CACHE_TIMES =
+            new HashMap<String, Long>();
+    private static final long CACHE_RETENTION_MS =
+            7L * 24L * 60L * 60L * 1000L;
+    private static final int MAX_CACHED_CONVERSATIONS = 100;
     private static volatile WhatsAppNotificationListener instance;
 
     private static class ReplyAction {
         final PendingIntent pendingIntent;
         final RemoteInput remoteInput;
+        final String conversationKey;
 
-        ReplyAction(PendingIntent pendingIntent, RemoteInput remoteInput) {
+        ReplyAction(PendingIntent pendingIntent, RemoteInput remoteInput,
+                    String conversationKey) {
             this.pendingIntent = pendingIntent;
             this.remoteInput = remoteInput;
+            this.conversationKey = conversationKey;
+        }
+    }
+
+    // Même clé que MainActivity.conversationKey().
+    public static String conversationKey(String packageName,
+                                         String contact) {
+        if (packageName == null) packageName = "com.whatsapp";
+        if (contact == null) contact = "WhatsApp";
+        return packageName + "|"
+                + contact.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static void pruneCachesLocked() {
+        long cutoff = System.currentTimeMillis() - CACHE_RETENTION_MS;
+        Iterator<Map.Entry<String, Long>> iterator =
+                CACHE_TIMES.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<String, Long> entry = iterator.next();
+            if (entry.getValue() == null
+                    || entry.getValue().longValue() < cutoff) {
+                CONVERSATION_REPLIES.remove(entry.getKey());
+                CONTENT_INTENTS.remove(entry.getKey());
+                iterator.remove();
+            }
+        }
+        while (CONVERSATION_REPLIES.size()
+                > MAX_CACHED_CONVERSATIONS) {
+            String oldestKey = null;
+            long oldestTime = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> entry
+                    : CACHE_TIMES.entrySet()) {
+                if (entry.getValue() != null
+                        && entry.getValue().longValue() < oldestTime) {
+                    oldestTime = entry.getValue().longValue();
+                    oldestKey = entry.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            CONVERSATION_REPLIES.remove(oldestKey);
+            CONTENT_INTENTS.remove(oldestKey);
+            CACHE_TIMES.remove(oldestKey);
         }
     }
 
@@ -78,30 +140,96 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         }
     }
 
-    public static boolean sendReply(Context context, String notificationKey, String replyText) {
-        if (context == null || notificationKey == null || notificationKey.isEmpty()
-                || replyText == null || replyText.trim().isEmpty()) return false;
+    public static boolean canReplyConversation(String conversationKey) {
+        if (conversationKey == null || conversationKey.isEmpty()) {
+            return false;
+        }
+        synchronized (ACTIVE_REPLIES) {
+            pruneCachesLocked();
+            return CONVERSATION_REPLIES.containsKey(conversationKey);
+        }
+    }
 
+    public static boolean sendReply(Context context, String notificationKey, String replyText) {
         ReplyAction action;
         synchronized (ACTIVE_REPLIES) {
             action = ACTIVE_REPLIES.get(notificationKey);
         }
-        if (action == null || action.pendingIntent == null || action.remoteInput == null) {
+        return sendWithAction(context, action, notificationKey, replyText);
+    }
+
+    // Enchaîner plusieurs réponses dans la même conversation,
+    // comme depuis la notification : le PendingIntent est
+    // réutilisé tant que WhatsApp le maintient. En cas d'échec
+    // réel, l'action est retirée et l'appelant propose le secours
+    // (« Continuer dans WhatsApp » / message en attente).
+    public static boolean sendReplyConversation(Context context,
+                                                String conversationKey,
+                                                String replyText) {
+        ReplyAction action;
+        synchronized (ACTIVE_REPLIES) {
+            pruneCachesLocked();
+            action = CONVERSATION_REPLIES.get(conversationKey);
+        }
+        return sendWithAction(context, action, null, replyText);
+    }
+
+    private static boolean sendWithAction(Context context,
+                                          ReplyAction action,
+                                          String notificationKey,
+                                          String replyText) {
+        if (context == null || replyText == null
+                || replyText.trim().isEmpty()) return false;
+        if (action == null || action.pendingIntent == null
+                || action.remoteInput == null) {
             return false;
         }
-
         try {
             Intent intent = new Intent();
             Bundle results = new Bundle();
-            results.putCharSequence(action.remoteInput.getResultKey(), replyText.trim());
+            results.putCharSequence(action.remoteInput.getResultKey(),
+                    replyText.trim());
             RemoteInput[] inputs = new RemoteInput[1];
             inputs[0] = action.remoteInput;
             RemoteInput.addResultsToIntent(inputs, intent, results);
             action.pendingIntent.send(context, 0, intent);
+            // Succès : on GARDE l'action. Elle est réutilisable
+            // pour le message suivant, exactement comme depuis
+            // la notification WhatsApp.
             return true;
         } catch (Exception e) {
             synchronized (ACTIVE_REPLIES) {
-                ACTIVE_REPLIES.remove(notificationKey);
+                if (notificationKey != null) {
+                    ACTIVE_REPLIES.remove(notificationKey);
+                }
+                if (action.conversationKey != null) {
+                    CONVERSATION_REPLIES.remove(action.conversationKey);
+                    CACHE_TIMES.remove(action.conversationKey);
+                }
+            }
+            return false;
+        }
+    }
+
+    // Ouvre directement la conversation dans WhatsApp grâce au
+    // contentIntent de sa notification, quand il est encore en
+    // mémoire. Renvoie false si l'appelant doit ouvrir WhatsApp
+    // normalement.
+    public static boolean openConversation(Context context,
+                                           String conversationKey) {
+        if (context == null || conversationKey == null) return false;
+        PendingIntent intent;
+        synchronized (ACTIVE_REPLIES) {
+            pruneCachesLocked();
+            intent = CONTENT_INTENTS.get(conversationKey);
+        }
+        if (intent == null) return false;
+        try {
+            intent.send(context, 0, null);
+            return true;
+        } catch (Exception e) {
+            synchronized (ACTIVE_REPLIES) {
+                CONTENT_INTENTS.remove(conversationKey);
             }
             return false;
         }
@@ -146,6 +274,9 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         }
         synchronized (ACTIVE_REPLIES) {
             ACTIVE_REPLIES.clear();
+            CONVERSATION_REPLIES.clear();
+            CONTENT_INTENTS.clear();
+            CACHE_TIMES.clear();
         }
     }
 
@@ -156,6 +287,9 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         }
         synchronized (ACTIVE_REPLIES) {
             ACTIVE_REPLIES.clear();
+            CONVERSATION_REPLIES.clear();
+            CONTENT_INTENTS.clear();
+            CACHE_TIMES.clear();
         }
         super.onDestroy();
     }
@@ -172,6 +306,12 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
 
         String key = sbn.getKey();
         synchronized (ACTIVE_REPLIES) {
+            // On retire la clé de notification, mais on garde le
+            // canal de la conversation : WhatsApp remplace souvent
+            // la notification après une réponse, et le
+            // PendingIntent reste réutilisable pour enchaîner.
+            // Il expirera tout seul ou sera retiré si un envoi
+            // échoue vraiment.
             ACTIVE_REPLIES.remove(key);
         }
 
@@ -187,9 +327,27 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         }
     }
 
-    private void cacheReplyAction(String key, Notification notification) {
-        if (key == null || key.isEmpty() || notification == null) return;
-
+    // Extrait et met en cache, dès l'arrivée de la notification
+    // et AVANT les filtres de contenu : action de réponse rapide
+    // (par clé et par conversation) et contentIntent. Une
+    // notification filtrée ensuite (résumé, technique, message
+    // vide, suppression locale) ne doit pas faire perdre le
+    // canal de réponse alors qu'Android le propose toujours.
+    private void cacheReplyAction(String key, String packageName,
+                                  String contact,
+                                  Notification notification) {
+        if (notification == null) return;
+        String convKey = conversationKey(packageName, contact);
+        boolean usableContact = contact != null
+                && !contact.trim().isEmpty()
+                && !"WhatsApp".equals(contact.trim());
+        synchronized (ACTIVE_REPLIES) {
+            pruneCachesLocked();
+            if (usableContact && notification.contentIntent != null) {
+                CONTENT_INTENTS.put(convKey, notification.contentIntent);
+                CACHE_TIMES.put(convKey, System.currentTimeMillis());
+            }
+        }
         Notification.Action[] actions = notification.actions;
         if (actions != null) {
             for (int i = 0; i < actions.length; i++) {
@@ -200,9 +358,20 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                     for (int j = 0; j < remoteInputs.length; j++) {
                         RemoteInput input = remoteInputs[j];
                         if (input != null) {
+                            ReplyAction replyAction = new ReplyAction(
+                                    action.actionIntent, input,
+                                    usableContact ? convKey : null);
                             synchronized (ACTIVE_REPLIES) {
-                                ACTIVE_REPLIES.put(key,
-                                        new ReplyAction(action.actionIntent, input));
+                                if (key != null && !key.isEmpty()) {
+                                    ACTIVE_REPLIES.put(key, replyAction);
+                                }
+                                if (usableContact) {
+                                    CONVERSATION_REPLIES.put(convKey,
+                                            replyAction);
+                                    CACHE_TIMES.put(convKey,
+                                            System.currentTimeMillis());
+                                    pruneCachesLocked();
+                                }
                             }
                             return;
                         }
@@ -210,11 +379,14 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 }
             }
         }
-
-        // La notification mise à jour ne propose plus de réponse :
-        // on retire l'ancienne action pour ne pas afficher un faux badge.
-        synchronized (ACTIVE_REPLIES) {
-            ACTIVE_REPLIES.remove(key);
+        // Cette notification ne propose pas de réponse : on retire
+        // seulement sa clé. Le canal de la conversation, lui, est
+        // conservé : une notification de remplacement peut arriver
+        // et le PendingIntent précédent reste souvent valable.
+        if (key != null && !key.isEmpty()) {
+            synchronized (ACTIVE_REPLIES) {
+                ACTIVE_REPLIES.remove(key);
+            }
         }
     }
 
@@ -227,6 +399,22 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
 
         Notification notification = sbn.getNotification();
         if (notification == null || notification.extras == null) return;
+
+        // Canal de réponse mis en cache immédiatement, avant tout
+        // filtre de contenu, dès qu'un contact est exploitable.
+        {
+            Bundle earlyExtras = notification.extras;
+            CharSequence earlyTitle = earlyExtras.getCharSequence(
+                    Notification.EXTRA_CONVERSATION_TITLE);
+            if (earlyTitle == null) {
+                earlyTitle = earlyExtras.getCharSequence(
+                        Notification.EXTRA_TITLE);
+            }
+            String earlyContact = cleanContact(firstNonEmpty(
+                    earlyTitle, null, "WhatsApp"));
+            cacheReplyAction(sbn.getKey(), packageName, earlyContact,
+                    notification);
+        }
 
         // Ignore les résumés de groupe et les notifications techniques.
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
@@ -344,7 +532,8 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             prefs.edit().putString(HISTORY, newHistory.toString()).apply();
         }
 
-        cacheReplyAction(notificationKey, notification);
+        // Le canal de réponse a déjà été mis en cache en tête de
+        // saveNotification, avant les filtres.
     }
 
     private String extractMessage(Bundle extras, String contact) {

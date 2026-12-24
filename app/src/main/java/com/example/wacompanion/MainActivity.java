@@ -64,6 +64,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Date;
 import java.util.Locale;
@@ -83,11 +84,10 @@ public class MainActivity extends Activity {
     private static final String WA_BOT_LAST_RESPONSE =
             "wa_bot_last_response";
     // Cerveau WA-Bot v2 : conversation en bulles, question en
-    // attente (oui/non), chips proposées et phrases incomprises.
+    // attente (oui/non) et phrases incomprises.
     // Tout reste local, borné, sans contenu WhatsApp.
     private static final String WA_BOT_CHAT = "wa_bot_chat";
     private static final String WA_BOT_PENDING = "wa_bot_pending";
-    private static final String WA_BOT_CHIPS = "wa_bot_chips";
     private static final String WA_BOT_UNKNOWN = "wa_bot_unknown";
     private static final String WA_BOT_VARIANT = "wa_bot_variant";
     private static final int BOT_BG = Color.rgb(16, 12, 34);
@@ -147,7 +147,6 @@ public class MainActivity extends Activity {
     private String lastConversationSignature = "";
     private EditText conversationReplyField;
     private ScrollView botScrollView;
-    private View botChatCardView;
     private EditText botCommandInputView;
     private String botDraftText = "";
     private boolean botFocusInput = false;
@@ -160,6 +159,11 @@ public class MainActivity extends Activity {
     private EditText newConvMessageInput;
     private String newConvNumberDraft = "";
     private String newConvMessageDraft = "";
+    // Messages en attente déjà proposés, pour ne pas redemander
+    // en boucle à chaque rafraîchissement.
+    private final HashSet<String> pendingPrompted =
+            new HashSet<String>();
+    private boolean checkingPending = false;
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private String lastRenderedSnapshot = "";
@@ -340,6 +344,7 @@ public class MainActivity extends Activity {
         }
 
         lastRenderedSnapshot = snapshot;
+        checkPendingMessages();
         displayNotifications();
         if (currentTab == 1) {
             rebuildBotView();
@@ -372,6 +377,12 @@ public class MainActivity extends Activity {
         builder.append(conversation.archived).append("|");
         builder.append(accentColor).append("|");
         builder.append(discreetMode).append("|");
+        builder.append(stateString(conversation, "pendingMessage", ""))
+                .append("|");
+        builder.append(stateBoolean(conversation, "pendingAutoSend",
+                false)).append("|");
+        builder.append(WhatsAppNotificationListener
+                .canReplyConversation(conversation.key)).append("|");
         for (int i = 0; i < conversation.items.size(); i++) {
             NotificationItem item = conversation.items.get(i);
             builder.append(item.key).append("|");
@@ -777,9 +788,10 @@ public class MainActivity extends Activity {
         switchTab(currentTab);
     }
 
-    // WA-Bot : mini IA locale faite de règles, visible dans l'app.
-    // Elle analyse uniquement les compteurs déjà présents sur le
-    // téléphone et n'envoie aucune donnée sur internet.
+    // WA-Bot : juste un chat. En-tête minimal, bulles, saisie.
+    // Tout le reste (chiffres, actions, journal) passe par la
+    // discussion : on lui demande, il répond. Aucune suggestion
+    // affichée, aucun tableau de bord.
     private void rebuildBotView() {
         if (botTabContainer == null) {
             return;
@@ -789,427 +801,63 @@ public class MainActivity extends Activity {
             botFocusInput = true;
         }
         botTabContainer.removeAllViews();
+        botTabContainer.setBackgroundColor(BOT_BG);
 
-        ArrayList<NotificationItem> items = loadNotifications();
-        ArrayList<Conversation> conversations = buildConversations(items);
+        int[] counts = botCounts();
 
-        int todoCount = 0;
-        int groupCount = 0;
-        int archivedCount = 0;
-        int pinnedCount = 0;
-        int localReplies = 0;
-        int bigBubbles = 0;
-        Conversation oldestTodo = null;
-        for (int i = 0; i < conversations.size(); i++) {
-            Conversation conversation = conversations.get(i);
-            if (conversation.todo && !conversation.archived) {
-                todoCount++;
-                if (oldestTodo == null
-                        || conversation.latest.time
-                                < oldestTodo.latest.time) {
-                    oldestTodo = conversation;
-                }
-            }
-            if (isGroup(conversation)) groupCount++;
-            if (conversation.archived) archivedCount++;
-            if (conversation.pinned) pinnedCount++;
-        }
-        for (int i = 0; i < items.size(); i++) {
-            NotificationItem item = items.get(i);
-            if (isOwn(item)) localReplies++;
-            if (item.message.length() > 500
-                    || countLines(item.message) >= 4) {
-                bigBubbles++;
-            }
-        }
-        final int duplicateCount = countExactDuplicates(items);
-        boolean permissionEnabled = hasNotificationAccess();
-        long autoBackupTime = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getLong(AUTO_BACKUP_TIME, 0);
+        // En-tête minimal : avatar, nom, une ligne d'état.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(12), dp(16), dp(10));
+        header.setBackgroundColor(BOT_SURFACE);
 
-        String observation = "Analyse locale : " + conversations.size()
-                + " conversations, " + todoCount + " à répondre, "
-                + duplicateCount + " doublon(s), "
-                + bigBubbles + " grosse(s) bulle(s).";
-        logBotObservation(observation);
-
-        ScrollView scroll = new ScrollView(this);
-        botScrollView = scroll;
-        scroll.setBackgroundColor(BOT_BG);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(BOT_BG);
-        page.setPadding(dp(16), dp(16), dp(16), dp(28));
-        scroll.addView(page);
-        botTabContainer.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-
-        LinearLayout hero = botCard();
-        LinearLayout heroRow = new LinearLayout(this);
-        heroRow.setOrientation(LinearLayout.HORIZONTAL);
-        heroRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView avatar = makeText("🤖", 48, Color.WHITE, true);
+        TextView avatar = makeText("🤖", 24, Color.WHITE, true);
         avatar.setGravity(Gravity.CENTER);
         GradientDrawable avatarBg = new GradientDrawable();
         avatarBg.setShape(GradientDrawable.OVAL);
         avatarBg.setColor(Color.rgb(124, 77, 255));
         avatar.setBackground(avatarBg);
         LinearLayout.LayoutParams avatarLp = new LinearLayout.LayoutParams(
-                dp(96), dp(96));
-        avatarLp.rightMargin = dp(14);
-        heroRow.addView(avatar, avatarLp);
+                dp(48), dp(48));
+        avatarLp.rightMargin = dp(12);
+        header.addView(avatar, avatarLp);
 
-        LinearLayout heroText = new LinearLayout(this);
-        heroText.setOrientation(LinearLayout.VERTICAL);
-        heroText.addView(makeText("WA-Bot", 32, TEXT_PRIMARY, true));
-        heroText.addView(makeText(
-                botMood(permissionEnabled, todoCount, duplicateCount),
-                15, BOT_ACCENT, true));
-        heroText.addView(makeText(
-                "Mini IA faite de code, avec un seul but : "
-                        + "améliorer WA Companion.",
-                13, TEXT_SECONDARY, false));
-        heroRow.addView(heroText, new LinearLayout.LayoutParams(
+        LinearLayout headerText = new LinearLayout(this);
+        headerText.setOrientation(LinearLayout.VERTICAL);
+        headerText.addView(makeText("WA-Bot", 18, TEXT_PRIMARY, true));
+        headerText.addView(makeText(
+                counts[2] > 0
+                        ? pluralBot(counts[2],
+                                "conversation à répondre",
+                                "conversations à répondre")
+                                + " • en local, sur ton téléphone"
+                        : "Toujours là, en local sur ton téléphone",
+                12, BOT_ACCENT, false));
+        header.addView(headerText, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        hero.addView(heroRow);
-        add(hero, makeText(
-                "WA-Bot réfléchit en local, sur ton téléphone. "
-                        + "Aucune conversation n'est envoyée sur internet.",
-                12, TEXT_SECONDARY, false), 0);
-        add(page, hero, 16);
-        add(page, buildBotChatCard(todoCount, duplicateCount), 16);
+        botTabContainer.addView(header);
 
-        int healthScore = botHealthScore(permissionEnabled, todoCount,
-                duplicateCount, bigBubbles, autoBackupTime);
-        int botXp = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getInt(WA_BOT_XP, 0);
-        int botLevel = botXp / 50 + 1;
-        LinearLayout dashboard = botCard();
-        add(dashboard, makeText(
-                "Tableau de bord WA-Bot", 16, TEXT_PRIMARY, true), 8);
-        add(dashboard, makeText(
-                "Santé de l'app : " + healthScore + "/100",
-                26, BOT_ACCENT, true), 6);
-        add(dashboard, makeText(
-                healthScore >= 85
-                        ? "État excellent. Je surveille, tu respires."
-                        : healthScore >= 60
-                                ? "État correct, avec quelques réglages "
-                                        + "à faire ci-dessous."
-                                : "État à améliorer : suis mes actions "
-                                        + "priorisées, je te guide.",
-                13, TEXT_SECONDARY, false), 8);
-        add(dashboard, makeText(
-                "Niveau WA-Bot : " + botLevel + " • " + botXp
-                        + " XP • encore " + (50 - (botXp % 50))
-                        + " XP avant le niveau " + (botLevel + 1),
-                14, TEXT_PRIMARY, true), 0);
-        add(page, dashboard, 16);
-
-        LinearLayout analysis = botCard();
-        add(analysis, makeText(
-                "Mon analyse du moment", 16, TEXT_PRIMARY, true), 8);
-        add(analysis, makeText(
-                "• " + conversations.size() + " conversations locales, "
-                        + items.size() + " éléments mémorisés\n"
-                        + "• " + todoCount + " à répondre • "
-                        + groupCount + " groupe(s)\n"
-                        + "• " + pinnedCount + " épinglée(s) • "
-                        + archivedCount + " archivée(s)\n"
-                        + "• " + localReplies + " réponses envoyées "
-                        + "depuis WA Companion\n"
-                        + "• " + duplicateCount + " doublon(s) évident(s) • "
-                        + bigBubbles + " grosse(s) bulle(s)\n"
-                        + "• Version installée : "
-                        + installedVersionName() + "\n"
-                        + "• Sauvegarde automatique : "
-                        + (autoBackupTime > 0
-                                ? formatFullTime(autoBackupTime)
-                                : "pas encore faite"),
-                14, TEXT_SECONDARY, false), 0);
-        if (oldestTodo != null) {
-            String who = discreetMode
-                    ? "une conversation masquée"
-                    : displayName(oldestTodo);
-            add(analysis, makeText(
-                    "Plus ancienne attente : " + who + ", depuis le "
-                            + formatFullTime(oldestTodo.latest.time) + ".",
-                    13, accentColor, true), 0);
-        }
-        add(page, analysis, 16);
-
-        LinearLayout adviceCard = botCard();
-        add(adviceCard, makeText(
-                "Conseil de WA-Bot", 16, TEXT_PRIMARY, true), 8);
-        add(adviceCard, makeText(currentBotAdvice(), 14,
-                TEXT_SECONDARY, false), 12);
-        adviceCard.addView(botButton(
-                "Demander un autre conseil à WA-Bot", true,
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        SharedPreferences prefs = getSharedPreferences(
-                                PREFS, MODE_PRIVATE);
-                        int next = prefs.getInt(WA_BOT_ADVICE_INDEX, 0) + 1;
-                        prefs.edit().putInt(WA_BOT_ADVICE_INDEX, next)
-                                .apply();
-                        gainBotXp(2);
-                        logBotObservation(
-                                "Conseil demandé par Vioue.");
-                        setBotResponse("💡 " + currentBotAdvice());
-                        botFocusInput = true;
-                        rebuildBotView();
-                    }
-                }), new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-        add(page, adviceCard, 16);
-
-
-        LinearLayout ideas = botCard();
-        add(ideas, makeText(
-                "Mes idées pour améliorer ton usage", 16,
-                TEXT_PRIMARY, true), 4);
-        add(ideas, makeText(
-                "Je propose, tu décides. Chaque bouton fait "
-                        + "vraiment l'action annoncée.",
-                12, TEXT_SECONDARY, false), 12);
-
-        if (!permissionEnabled) {
-            addBotSuggestion(ideas,
-                    "Je ne peux pas lire les nouvelles notifications.",
-                    "Active l'accès aux notifications pour que je puisse "
-                            + "travailler avec des données fraîches.",
-                    "Activer l'accès", new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            openNotificationSettings();
-                        }
-                    });
-        }
-        if (todoCount > 0) {
-            addBotSuggestion(ideas,
-                    "Tu as " + todoCount + " conversation(s) à répondre.",
-                    "Commence par la plus ancienne, puis archive ce qui "
-                            + "est terminé pour garder la liste claire.",
-                    "Voir les conversations à répondre",
-                    new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            currentFilter = "todo";
-                            switchTab(0);
-                            lastRenderedSnapshot = "";
-                            refreshIfChanged();
-                        }
-                    });
-        }
-        if (duplicateCount > 0) {
-            addBotSuggestion(ideas,
-                    "J'ai repéré " + duplicateCount
-                            + " doublon(s) évident(s).",
-                    "Ce sont des éléments strictement identiques. "
-                            + "Je peux les retirer de l'historique local, "
-                            + "sans toucher à WhatsApp.",
-                    "Nettoyer les doublons",
-                    new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            confirmCleanDuplicates();
-                        }
-                    });
-        }
-        if (bigBubbles > 0) {
-            addBotSuggestion(ideas,
-                    bigBubbles + " grosse(s) bulle(s) multi-lignes "
-                            + "rendent la relecture plus lourde.",
-                    "C'est souvent WhatsApp qui regroupe plusieurs "
-                            + "messages dans une seule notification. "
-                            + "Une prochaine amélioration pourra les "
-                            + "séparer en bulles distinctes.",
-                    "Voir les groupes", new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            currentFilter = "groups";
-                            switchTab(0);
-                            lastRenderedSnapshot = "";
-                            refreshIfChanged();
-                        }
-                    });
-        }
-        if (groupCount > 0 && pinnedCount == 0) {
-            addBotSuggestion(ideas,
-                    "Tu suis " + groupCount + " groupe(s), "
-                            + "mais rien n'est épinglé.",
-                    "Épingle les conversations importantes avec un "
-                            + "appui long : elles resteront en haut.",
-                    "Voir les groupes", new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            currentFilter = "groups";
-                            switchTab(0);
-                            lastRenderedSnapshot = "";
-                            refreshIfChanged();
-                        }
-                    });
-        }
-        if (!discreetMode) {
-            addBotSuggestion(ideas,
-                    "Les aperçus de messages sont visibles.",
-                    "Le mode discret masque les aperçus quand "
-                            + "quelqu'un regarde ton écran.",
-                    "Activer le mode discret",
-                    new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            getSharedPreferences(PREFS, MODE_PRIVATE)
-                                    .edit()
-                                    .putBoolean("discreet_mode", true)
-                                    .apply();
-                            discreetMode = true;
-                            logBotObservation(
-                                    "Mode discret activé sur mon conseil.");
-                            recreate();
-                        }
-                    });
-        }
-        addBotSuggestion(ideas,
-                "Une nouvelle version peut déjà m'améliorer.",
-                "Je peux vérifier tout de suite si une mise à jour "
-                        + "de WA Companion est disponible.",
-                "Vérifier les mises à jour",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        checkForUpdate();
-                    }
-                });
-        addBotSuggestion(ideas,
-                "Garde une copie de ta mémoire locale.",
-                "La sauvegarde automatique protège l'app, mais un "
-                        + "export dans tes notes protège aussi en cas "
-                        + "de désinstallation.",
-                "Exporter ma mémoire locale",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        exportLocalMemory();
-                    }
-                });
-        add(page, ideas, 16);
-
-        LinearLayout groupCard = botCard();
-        add(groupCard, makeText(
-                "Actions puissantes", 16, TEXT_PRIMARY, true), 6);
-        add(groupCard, makeText(
-                "Actions groupées locales, toujours avec confirmation "
-                        + "quand elles modifient ton historique.",
-                12, TEXT_SECONDARY, false), 12);
-        addBotSuggestion(groupCard,
-                "Tout marquer comme lu",
-                "Les badges À répondre disparaissent localement. "
-                        + "WhatsApp n'est pas modifié.",
-                "Marquer toutes les conversations comme lues",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        confirmBotGroupAction("read");
-                    }
-                });
-        addBotSuggestion(groupCard,
-                "Archiver les anciennes conversations lues",
-                "Archive localement les conversations sans attente, "
-                        + "non épinglées, inactives depuis plus de 7 jours.",
-                "Archiver les anciennes conversations lues",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        confirmBotGroupAction("archive");
-                    }
-                });
-        addBotSuggestion(groupCard,
-                "Nettoyer les doublons exacts",
-                "Retire uniquement les éléments strictement identiques "
-                        + "de l'historique local.",
-                "Supprimer les doublons exacts",
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        confirmCleanDuplicates();
-                    }
-                });
-        add(page, groupCard, 16);
-
-        LinearLayout journal = botCard();
-        add(journal, makeText(
-                "Journal de WA-Bot", 16, TEXT_PRIMARY, true), 8);
-        ArrayList<String> entries = loadBotJournal();
-        if (entries.isEmpty()) {
-            add(journal, makeText(
-                    "Je viens de naître. Mes observations "
-                            + "apparaîtront ici.",
-                    13, TEXT_SECONDARY, false), 0);
-        } else {
-            StringBuilder text = new StringBuilder();
-            for (int i = 0; i < entries.size(); i++) {
-                if (i > 0) text.append("\n");
-                text.append("• ").append(entries.get(i));
-            }
-            add(journal, makeText(text.toString(), 13,
-                    TEXT_SECONDARY, false), 0);
-        }
-        add(journal, makeText(
-                "Mon journal ne contient que des compteurs et des "
-                        + "libellés génériques, jamais le contenu "
-                        + "de tes messages.",
-                12, TEXT_SECONDARY, false), 0);
-        add(page, journal, 0);
-
-        if (botFocusInput) {
-            botFocusInput = false;
-            final ScrollView scrollRef = botScrollView;
-            final View chatRef = botChatCardView;
-            final EditText inputRef = botCommandInputView;
-            if (scrollRef != null && chatRef != null) {
-                scrollRef.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        scrollRef.smoothScrollTo(0,
-                                Math.max(0, chatRef.getTop() - dp(8)));
-                        if (inputRef != null) {
-                            inputRef.requestFocus();
-                            inputRef.setSelection(
-                                    inputRef.getText().length());
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    // ---------- Conversation WA-Bot en bulles ----------
-    private LinearLayout buildBotChatCard(int todoCount,
-                                          int duplicateCount) {
-        LinearLayout card = botCard();
-        botChatCardView = card;
-        add(card, makeText("Discute avec WA-Bot", 16,
-                TEXT_PRIMARY, true), 4);
-        add(card, makeText(
-                "Parle-moi normalement, en français : "
-                        + "« qui attend depuis le plus longtemps ? », "
-                        + "« fais un résumé », « cherche maman », "
-                        + "« raconte une blague »...",
-                12, TEXT_SECONDARY, false), 12);
+        // Bulles de discussion, plein écran.
+        ScrollView scroll = new ScrollView(this);
+        botScrollView = scroll;
+        scroll.setBackgroundColor(BOT_BG);
+        LinearLayout bubbles = new LinearLayout(this);
+        bubbles.setOrientation(LinearLayout.VERTICAL);
+        bubbles.setPadding(dp(14), dp(14), dp(14), dp(10));
+        scroll.addView(bubbles);
+        botTabContainer.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         JSONArray chat = loadBotChat();
         if (chat.length() == 0) {
-            appendBotChat("bot", "Salut Vioue ! 🤖 Moi c'est WA-Bot, "
-                    + "la mini IA locale de WA Companion. Demande-moi "
-                    + "un résumé, qui attend une réponse, un conseil, "
-                    + "ou écris « que sais-tu faire ? ».");
+            appendBotChat("bot", "Salut Vioue ! 🤖 Moi c'est WA-Bot. "
+                    + "Parle-moi de tout : tes conversations, une "
+                    + "blague, un calcul, un jeu, ou même tape des "
+                    + "lettres au hasard, je répondrai quand même.");
             chat = loadBotChat();
         }
-        int first = Math.max(0, chat.length() - 30);
+        int first = Math.max(0, chat.length() - 40);
         for (int i = first; i < chat.length(); i++) {
             JSONObject entry = chat.optJSONObject(i);
             if (entry == null) continue;
@@ -1219,81 +867,40 @@ public class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(fromUser ? Gravity.END : Gravity.START);
-            TextView bubble = makeText(
-                    (fromUser ? "" : "🤖 ") + text, 14,
+            TextView bubble = makeText(text, 15,
                     fromUser ? Color.BLACK : TEXT_PRIMARY, false);
-            bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
+            bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
             bubble.setBackground(roundBox(
-                    fromUser ? BOT_ACCENT : BOT_BG, 16));
+                    fromUser ? BOT_ACCENT : BOT_SURFACE, 18));
             LinearLayout.LayoutParams bubbleLp =
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT);
             if (fromUser) {
-                bubbleLp.leftMargin = dp(48);
+                bubbleLp.leftMargin = dp(56);
             } else {
-                bubbleLp.rightMargin = dp(48);
+                bubbleLp.rightMargin = dp(56);
             }
             row.addView(bubble, bubbleLp);
-            add(card, row, 8);
+            add(bubbles, row, 8);
         }
 
-        // Chips de suggestions tapables (contextuelles ou de repli).
-        ArrayList<String> chips = loadBotChips();
-        if (chips.isEmpty()) {
-            if (todoCount > 0) {
-                chips.add("Qui attend depuis le plus longtemps ?");
-            }
-            if (duplicateCount > 0) {
-                chips.add("Combien de doublons ?");
-            }
-            chips.add("Fais-moi un résumé");
-            chips.add("Santé de l'app");
-            chips.add("Un conseil");
-            chips.add("Que sais-tu faire ?");
-            chips.add("Raconte une blague");
-        }
-        HorizontalScrollView chipsScroll =
-                new HorizontalScrollView(this);
-        chipsScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout chipsRow = new LinearLayout(this);
-        chipsRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < chips.size(); i++) {
-            final String chipText = chips.get(i);
-            TextView chip = makeText(chipText, 13, BOT_ACCENT, true);
-            chip.setPadding(dp(14), dp(10), dp(14), dp(10));
-            chip.setMinHeight(dp(48));
-            chip.setGravity(Gravity.CENTER);
-            chip.setBackground(roundBox(BOT_BG, 18));
-            chip.setContentDescription("Demander à WA-Bot : " + chipText);
-            chip.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    runBotCommand(chipText);
-                }
-            });
-            LinearLayout.LayoutParams chipLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            chipLp.rightMargin = dp(8);
-            chipsRow.addView(chip, chipLp);
-        }
-        chipsScroll.addView(chipsRow);
-        add(card, chipsScroll, 10);
-
+        // Saisie + bouton envoyer, en bas. Rien d'autre.
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(dp(12), dp(8), dp(12), dp(12));
+        inputRow.setBackgroundColor(BOT_BG);
         final EditText commandInput = new EditText(this);
         botCommandInputView = commandInput;
         commandInput.setSingleLine(true);
         commandInput.setHint("Écris à WA-Bot...");
         commandInput.setTextColor(TEXT_PRIMARY);
         commandInput.setHintTextColor(TEXT_SECONDARY);
-        commandInput.setBackground(roundBox(BOT_BG, 14));
-        commandInput.setPadding(dp(14), dp(10), dp(14), dp(10));
-        commandInput.setMinHeight(dp(48));
+        commandInput.setBackground(roundBox(BOT_SURFACE, 24));
+        commandInput.setPadding(dp(16), dp(10), dp(16), dp(10));
+        commandInput.setMinHeight(dp(50));
+        commandInput.setTextSize(15);
         if (botDraftText != null && !botDraftText.isEmpty()) {
             commandInput.setText(botDraftText);
             commandInput.setSelection(botDraftText.length());
@@ -1325,19 +932,45 @@ public class MainActivity extends Activity {
                 });
         inputRow.addView(commandInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button send = botButton("Envoyer", true,
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        runBotCommand(commandInput.getText().toString());
-                    }
-                });
+
+        TextView send = makeText("➤", 20, Color.BLACK, true);
+        send.setGravity(Gravity.CENTER);
+        GradientDrawable sendBg = new GradientDrawable();
+        sendBg.setShape(GradientDrawable.OVAL);
+        sendBg.setColor(BOT_ACCENT);
+        send.setBackground(sendBg);
+        send.setContentDescription("Envoyer à WA-Bot");
+        send.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                runBotCommand(commandInput.getText().toString());
+            }
+        });
         LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+                dp(50), dp(50));
         sendLp.leftMargin = dp(8);
         inputRow.addView(send, sendLp);
-        add(card, inputRow, 0);
-        return card;
+        botTabContainer.addView(inputRow);
+
+        // Toujours montrer la dernière bulle, garder le clavier.
+        final ScrollView scrollRef = scroll;
+        scrollRef.post(new Runnable() {
+            @Override
+            public void run() {
+                scrollRef.fullScroll(View.FOCUS_DOWN);
+            }
+        });
+        if (botFocusInput) {
+            botFocusInput = false;
+            commandInput.post(new Runnable() {
+                @Override
+                public void run() {
+                    commandInput.requestFocus();
+                    commandInput.setSelection(
+                            commandInput.getText().length());
+                }
+            });
+        }
     }
 
     private JSONArray loadBotChat() {
@@ -1358,7 +991,7 @@ public class MainActivity extends Activity {
             entry.put("time", System.currentTimeMillis());
             chat.put(entry);
             JSONArray trimmed = new JSONArray();
-            int first = Math.max(0, chat.length() - 60);
+            int first = Math.max(0, chat.length() - 120);
             for (int i = first; i < chat.length(); i++) {
                 trimmed.put(chat.optJSONObject(i));
             }
@@ -1367,38 +1000,6 @@ public class MainActivity extends Activity {
                     .apply();
         } catch (Exception e) {
             // Conversation WA-Bot facultative.
-        }
-    }
-
-    private ArrayList<String> loadBotChips() {
-        ArrayList<String> chips = new ArrayList<String>();
-        try {
-            JSONArray saved = new JSONArray(
-                    getSharedPreferences(PREFS, MODE_PRIVATE)
-                            .getString(WA_BOT_CHIPS, "[]"));
-            for (int i = 0; i < saved.length() && chips.size() < 5; i++) {
-                String chip = saved.optString(i, "");
-                if (!chip.isEmpty()) chips.add(chip);
-            }
-        } catch (Exception e) {
-            // Chips facultatives.
-        }
-        return chips;
-    }
-
-    private void saveBotChips(String[] chips) {
-        try {
-            JSONArray saved = new JSONArray();
-            if (chips != null) {
-                for (int i = 0; i < chips.length; i++) {
-                    saved.put(chips[i]);
-                }
-            }
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString(WA_BOT_CHIPS, saved.toString())
-                    .apply();
-        } catch (Exception e) {
-            // Chips facultatives.
         }
     }
 
@@ -1604,6 +1205,22 @@ public class MainActivity extends Activity {
             botSay("💡 " + currentBotAdvice());
             return true;
         }
+        if ("game".equals(action)) {
+            int target = botRandom(100) + 1;
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            prefs.edit().putInt(WA_BOT_GUESS, target)
+                    .putInt(WA_BOT_GUESS_TRIES, 0).apply();
+            setBotPending("guess");
+            botSay("Parfait, devinette ! Je pense à un nombre "
+                    + "entre 1 et 100. À toi de deviner, je te "
+                    + "dirai plus grand ou plus petit.");
+            return true;
+        }
+        if (action != null && action.startsWith("typo:")) {
+            runBotCommand(action.substring(5));
+            return true;
+        }
         if ("whatsapp".equals(action)) {
             botSay("J'ouvre WhatsApp.");
             openWhatsApp();
@@ -1651,9 +1268,14 @@ public class MainActivity extends Activity {
         }
         appendBotChat("user", raw);
         gainBotXp(1);
-        saveBotChips(null);
         int[] counts = botCounts();
         String pending = botPending();
+
+        // Cerveau v3, passe précoce : jeux en cours, mémoire,
+        // calculs, émotions, charabia et messages très courts.
+        if (botBrainEarly(raw, command, pending)) {
+            return;
+        }
 
         // Oui / non en réponse à ma dernière question.
         boolean yes = botWord(command, "oui") || botWord(command, "ok")
@@ -1737,17 +1359,7 @@ public class MainActivity extends Activity {
         }
         if (hasAny(command, "blague", "fais moi rire", "rigole",
                 "drole", "humour")) {
-            botSay(pickBot(
-                    "Pourquoi les robots ne prennent-ils jamais "
-                            + "de café ? Parce qu'ils préfèrent les "
-                            + "mises à jour. ☕🤖",
-                    "Que dit un message WhatsApp à un autre ? "
-                            + "« On se retrouve dans les notifications. »",
-                    "Pourquoi WA-Bot ne se perd-il jamais ? "
-                            + "Parce qu'il suit toujours le fil... "
-                            + "de discussion.",
-                    "Quel est le comble pour une mini IA locale ? "
-                            + "Avoir peur de sortir de l'application."));
+            botSay(botJoke());
             return;
         }
         if (hasAny(command, "qui es tu", "ton nom", "tu t appelles",
@@ -2335,39 +1947,1662 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Repli intelligent : reformuler, proposer des chips proches,
-        // journaliser la phrase localement pour apprendre.
-        logBotUnknown(raw);
-        String[] chips;
-        if (hasAny(command, "conv", "discut", "parle", "ecri")) {
-            chips = new String[]{"Fais-moi un résumé",
-                    "Qui attend depuis le plus longtemps ?",
-                    "Combien de conversations ?"};
-        } else if (hasAny(command, "app", "telephone", "reglage",
-                "option")) {
-            chips = new String[]{"Santé de l'app",
-                    "Vérifier les mises à jour",
-                    "Active le mode discret"};
-        } else if (hasAny(command, "toi", "tu", "bot", "robot")) {
-            chips = new String[]{"Qui es-tu ?",
-                    "Que sais-tu faire ?", "Raconte une blague"};
-        } else {
-            chips = new String[]{"Fais-moi un résumé",
-                    "Que sais-tu faire ?", "Un conseil"};
+        // Cerveau v3, passe tardive : sujets de discussion,
+        // culture générale, charabia de clavier, fautes de
+        // frappe devinées, puis repli vivant avec relance.
+        botBrainLate(raw, command);
+    }
+
+    // ----------------------------------------------------------
+    // Cerveau WA-Bot v3 : moteur de motifs local, inspiré des
+    // chatbots classiques amateurs (ELIZA : reformulation par
+    // motifs ; ALICE/AIML : catégories motif -> réponses
+    // multiples, wildcards, sujet de conversation, mémoire de
+    // l'utilisateur ; Mitsuku/Cleverbot : réponses variées et
+    // relances). Code original, 100 % local, aucune API.
+    // ----------------------------------------------------------
+
+    private static final String WA_BOT_USER_NAME = "wa_bot_user_name";
+    private static final String WA_BOT_LIKES = "wa_bot_likes";
+    private static final String WA_BOT_DISLIKES = "wa_bot_dislikes";
+    private static final String WA_BOT_FAVORITE = "wa_bot_favorite";
+    private static final String WA_BOT_MOOD = "wa_bot_mood";
+    private static final String WA_BOT_TOPIC = "wa_bot_topic";
+    private static final String WA_BOT_GUESS = "wa_bot_guess";
+    private static final String WA_BOT_GUESS_TRIES = "wa_bot_guess_tries";
+
+    private String botPref(String key) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(key, "");
+    }
+
+    private void botSetPref(String key, String value) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(key, value == null ? "" : value).apply();
+    }
+
+    private String botUserName() {
+        String name = botPref(WA_BOT_USER_NAME);
+        return name.isEmpty() ? "Vioue" : name;
+    }
+
+    private String pickBotArray(String[] variants) {
+        return pickBot(variants);
+    }
+
+    private int botRandom(int bound) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int index = prefs.getInt(WA_BOT_VARIANT, 0);
+        prefs.edit().putInt(WA_BOT_VARIANT, index + 1).apply();
+        long mix = System.currentTimeMillis() / 997L + index * 31L;
+        return (int) Math.abs(mix % bound);
+    }
+
+    // Wildcard style AIML : capture ce qui suit un motif.
+    private String captureAfter(String command, String marker) {
+        int at = command.indexOf(marker);
+        if (at < 0) return null;
+        String rest = command.substring(at + marker.length()).trim();
+        return rest.isEmpty() ? null : rest;
+    }
+
+    private String captureAny(String command, String... markers) {
+        for (int i = 0; i < markers.length; i++) {
+            String captured = captureAfter(command, markers[i]);
+            if (captured != null) return captured;
         }
-        saveBotChips(chips);
+        return null;
+    }
+
+    // Reformulation ELIZA : je <-> tu, mon <-> ton, etc.
+    private String swapPronouns(String text) {
+        String[] words = text.split(" ");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < words.length; i++) {
+            String w = words[i];
+            if ("je".equals(w)) w = "tu";
+            else if ("tu".equals(w)) w = "je";
+            else if ("mon".equals(w)) w = "ton";
+            else if ("ton".equals(w)) w = "mon";
+            else if ("ma".equals(w)) w = "ta";
+            else if ("ta".equals(w)) w = "ma";
+            else if ("mes".equals(w)) w = "tes";
+            else if ("tes".equals(w)) w = "mes";
+            else if ("moi".equals(w)) w = "toi";
+            else if ("toi".equals(w)) w = "moi";
+            else if ("suis".equals(w)) w = "es";
+            else if ("ai".equals(w)) w = "as";
+            if (out.length() > 0) out.append(" ");
+            out.append(w);
+        }
+        return out.toString();
+    }
+
+    private boolean matchesTrigger(String command, String trigger) {
+        if (trigger.indexOf(' ') >= 0) {
+            return command.contains(trigger);
+        }
+        return botWord(command, trigger);
+    }
+
+    // Catégorie AIML : motifs -> réponses multiples, sujet retenu.
+    private boolean botTopic(String command, String topic,
+                             String[] triggers, String[] replies) {
+        for (int i = 0; i < triggers.length; i++) {
+            if (matchesTrigger(command, triggers[i])) {
+                botSetPref(WA_BOT_TOPIC, topic);
+                botSay(pickBotArray(replies));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String botJoke() {
+        return pickBotArray(new String[]{
+                "Pourquoi les robots ne prennent-ils jamais de café ? "
+                        + "Parce qu'ils préfèrent les mises à jour. ☕🤖",
+                "Que dit un message WhatsApp à un autre ? "
+                        + "« On se retrouve dans les notifications. »",
+                "Pourquoi WA-Bot ne se perd-il jamais ? Parce qu'il "
+                        + "suit toujours le fil... de discussion.",
+                "Quel est le comble pour une mini IA locale ? Avoir "
+                        + "peur de sortir de l'application.",
+                "Que fait un téléphone quand il est fatigué ? Il se "
+                        + "met en mode avion pour souffler.",
+                "Pourquoi les plongeurs plongent-ils toujours en "
+                        + "arrière ? Parce que sinon, ils tombent "
+                        + "dans le bateau.",
+                "Quel est l'animal le plus heureux ? Le hibou, "
+                        + "parce que sa femme est chouette.",
+                "Que dit une imprimante à une autre ? « J'ai "
+                        + "l'impression qu'on se connaît. »",
+                "Pourquoi les squelettes ne se battent-ils jamais ? "
+                        + "Ils n'ont pas le cœur à ça.",
+                "Quel est le comble pour un électricien ? De ne pas "
+                        + "être au courant.",
+                "Que fait une fraise sur un cheval ? Tagada tagada.",
+                "Pourquoi le livre de maths est-il triste ? Parce "
+                        + "qu'il a trop de problèmes.",
+                "Quel est le sport préféré des insectes ? Le "
+                        + "criquet... enfin, le cricket.",
+                "Que dit un citron quand il est pressé ? « Je suis "
+                        + "sous pression ! »",
+                "Pourquoi les vaches ferment-elles les yeux quand "
+                        + "on les trait ? Pour faire du lait concentré.",
+                "Quel est le comble pour un jardinier ? De raconter "
+                        + "des salades.",
+                "Que fait un chat dans un magasin de jouets ? Il "
+                        + "cherche une souris sans fil.",
+                "Pourquoi les ordinateurs n'aiment-ils pas le "
+                        + "soleil ? Ils ont peur des fenêtres ouvertes.",
+                "Quel est l'aliment le plus drôle ? Le riz, parce "
+                        + "qu'il fait rire... enfin, il est cuit.",
+                "Que dit une banane à une autre ? « Tu as une "
+                        + "mine épluchée aujourd'hui. »",
+                "Pourquoi WA-Bot ne raconte-t-il jamais de secrets ? "
+                        + "Parce que tout reste en local. 🤖",
+                "Quel est le comble pour un poisson ? D'avoir le "
+                        + "mal de mer.",
+                "Que fait un robot quand il a faim ? Il mange des "
+                        + "cookies... de navigateur.",
+                "Pourquoi les étoiles ne font-elles pas de bruit ? "
+                        + "Parce qu'elles sont dans le vide de la "
+                        + "conversation.",
+                "Quel est le plat préféré des robots ? Les puces... "
+                        + "électroniques, bien sûr.",
+                "Que dit un mur à un autre mur ? « On se retrouve "
+                        + "au coin. »"});
+    }
+
+    private String botFact() {
+        return pickBotArray(new String[]{
+                "Le savais-tu ? Le cœur d'une crevette se trouve "
+                        + "dans sa tête.",
+                "Le savais-tu ? Les pieuvres ont trois cœurs et le "
+                        + "sang bleu.",
+                "Le savais-tu ? Le miel ne périme pratiquement "
+                        + "jamais : on en a retrouvé du comestible "
+                        + "dans des tombes égyptiennes.",
+                "Le savais-tu ? Un jour sur Vénus dure plus "
+                        + "longtemps qu'une année sur Vénus.",
+                "Le savais-tu ? Les bananes sont légèrement "
+                        + "radioactives, à cause du potassium.",
+                "Le savais-tu ? Le premier message texte de "
+                        + "l'histoire disait « Joyeux Noël », en 1992.",
+                "Le savais-tu ? Ton téléphone a plus de puissance "
+                        + "de calcul que les ordinateurs qui ont "
+                        + "envoyé Apollo sur la Lune.",
+                "Le savais-tu ? Les flamants roses naissent gris ; "
+                        + "c'est leur nourriture qui les rend roses.",
+                "Le savais-tu ? Il y a plus de parties d'échecs "
+                        + "possibles que d'atomes dans l'univers "
+                        + "observable.",
+                "Le savais-tu ? Le mot « robot » vient du tchèque "
+                        + "« robota », qui veut dire travail forcé.",
+                "Le savais-tu ? ELIZA, un des premiers chatbots, "
+                        + "date de 1966. Je suis son arrière-petit-"
+                        + "cousin, en plus drôle.",
+                "Le savais-tu ? Les loutres se tiennent la patte "
+                        + "en dormant pour ne pas dériver.",
+                "Le savais-tu ? La tour Eiffel grandit d'environ "
+                        + "15 cm en été, à cause de la chaleur.",
+                "Le savais-tu ? Un nuage moyen pèse environ "
+                        + "500 tonnes, comme 100 éléphants.",
+                "Le savais-tu ? Les chats ne sentent pas le goût "
+                        + "sucré.",
+                "Le savais-tu ? Le Sahara était autrefois une "
+                        + "savane verte avec des lacs.",
+                "Le savais-tu ? Ton cerveau produit assez "
+                        + "d'électricité pour alimenter une petite "
+                        + "ampoule.",
+                "Le savais-tu ? Les requins existent depuis plus "
+                        + "longtemps que les arbres.",
+                "Le savais-tu ? Le premier emoji a été créé au "
+                        + "Japon en 1999.",
+                "Le savais-tu ? WhatsApp a été créé en 2009 par "
+                        + "deux anciens employés de Yahoo.",
+                "Le savais-tu ? Il existe plus de 3 000 espèces "
+                        + "de moustiques, et seules les femelles "
+                        + "piquent.",
+                "Le savais-tu ? La Lune s'éloigne de la Terre "
+                        + "d'environ 4 cm par an.",
+                "Le savais-tu ? Les fourmis ne dorment jamais "
+                        + "vraiment, elles font des micro-siestes.",
+                "Le savais-tu ? Le code que je suis fait plus de "
+                        + "4 000 lignes, et je tiens dans ta poche."});
+    }
+
+    // Mémoire de l'utilisateur, style AIML : prénom, goûts,
+    // préférences, humeur. Tout reste sur le téléphone.
+    private boolean botMemory(String raw, String command) {
+        String captured;
+        captured = captureAny(command, "je m appelle ",
+                "mon prenom est ", "appelle moi ", "moi c est ");
+        if (captured != null && captured.length() <= 30
+                && !hasAny(captured, "pas", "plus", "quoi")) {
+            String name = captured.split(" ")[0];
+            name = name.substring(0, 1).toUpperCase(Locale.FRENCH)
+                    + name.substring(1);
+            botSetPref(WA_BOT_USER_NAME, name);
+            gainBotXp(3);
+            botSay(pickBot(
+                    "Enchanté, " + name + " ! Je retiens ton prénom. "
+                            + "Tu peux me tester : « comment je "
+                            + "m'appelle ? »",
+                    name + ", c'est noté dans ma mémoire locale. "
+                            + "Je ne l'oublierai pas, promis de robot."));
+            return true;
+        }
+        if (hasAny(command, "comment je m appelle",
+                "mon prenom", "tu connais mon nom",
+                "quel est mon nom")) {
+            botSay("Tu t'appelles " + botUserName()
+                    + ", bien sûr. Ma mémoire locale est "
+                    + "infaillible... enfin, presque. 🤖");
+            return true;
+        }
+        captured = captureAny(command, "je n aime pas ",
+                "je deteste ", "j ai horreur de ");
+        if (captured != null) {
+            botSetPref(WA_BOT_DISLIKES, captured);
+            botSay(pickBot(
+                    "Noté : tu n'aimes pas " + captured
+                            + ". Je m'en souviendrai.",
+                    "Compris, " + captured + ", très peu pour toi. "
+                            + "C'est rangé dans ma mémoire."));
+            return true;
+        }
+        captured = captureAny(command, "j adore ", "j aime ",
+                "je kiffe ", "je suis fan de ");
+        if (captured != null) {
+            botSetPref(WA_BOT_LIKES, captured);
+            gainBotXp(2);
+            botSay(pickBot(
+                    "Tu aimes " + captured + " ? Noté ! Qu'est-ce "
+                            + "que tu aimes le plus là-dedans ?",
+                    captured + ", excellent goût, " + botUserName()
+                            + ". Je retiens ça.",
+                    "C'est enregistré : " + captured
+                            + ". Demande-moi plus tard « qu'est-ce "
+                            + "que j'aime ? » pour vérifier."));
+            return true;
+        }
+        if (hasAny(command, "qu est ce que j aime",
+                "ce que j aime", "mes gouts", "tu sais ce que j aime")) {
+            String likes = botPref(WA_BOT_LIKES);
+            String dislikes = botPref(WA_BOT_DISLIKES);
+            String favorite = botPref(WA_BOT_FAVORITE);
+            if (likes.isEmpty() && dislikes.isEmpty()
+                    && favorite.isEmpty()) {
+                botSay("Tu ne m'as encore rien dit ! Dis-moi par "
+                        + "exemple « j'aime les pizzas » ou « mon "
+                        + "film préféré est... » et je retiendrai.");
+            } else {
+                StringBuilder text = new StringBuilder(
+                        "D'après ma mémoire locale, " + botUserName()
+                                + " :");
+                if (!likes.isEmpty()) {
+                    text.append("\n• Tu aimes : ").append(likes);
+                }
+                if (!favorite.isEmpty()) {
+                    text.append("\n• Ton préféré : ").append(favorite);
+                }
+                if (!dislikes.isEmpty()) {
+                    text.append("\n• Tu n'aimes pas : ")
+                            .append(dislikes);
+                }
+                botSay(text.toString());
+            }
+            return true;
+        }
+        if (command.contains("prefere") && command.contains(" est ")) {
+            String favorite = captureAfter(command, " est ");
+            if (favorite != null && favorite.length() <= 60) {
+                botSetPref(WA_BOT_FAVORITE, favorite);
+                botSay("Noté : ton préféré, c'est " + favorite
+                        + ". Je m'en souviendrai, " + botUserName()
+                        + ".");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reformulations ELIZA : émotions, envies, opinions.
+    private boolean botEliza(String command) {
+        String captured;
+        String name = botUserName();
+
+        if (hasAny(command, "je suis triste", "je suis deprime",
+                "je vais mal", "ca va mal", "je suis malheureux",
+                "j ai le moral a zero", "je pleure")) {
+            botSetPref(WA_BOT_MOOD, "triste");
+            String because = captureAfter(command, "parce que ");
+            botSay(because != null
+                    ? pickBot(
+                            "Je suis désolé, " + name + ". "
+                                    + capitalize(because)
+                                    + ", ça a l'air de te peser. "
+                                    + "Tu veux m'en dire plus ?",
+                            "Ça me touche que tu me le dises. "
+                                    + "Qu'est-ce qui te ferait du "
+                                    + "bien, là, tout de suite ?")
+                    : pickBot(
+                            "Oh non, " + name + ". Qu'est-ce qui "
+                                    + "s'est passé ? Je t'écoute, "
+                                    + "sans juger.",
+                            "Je suis là. Tu veux en parler, ou "
+                                    + "préfères-tu que je te change "
+                                    + "les idées avec une blague ?",
+                            "Les jours sans, ça arrive à tout le "
+                                    + "monde. Même les robots ont "
+                                    + "des batteries faibles. On "
+                                    + "recharge ensemble ?"));
+            return true;
+        }
+        if (hasAny(command, "je suis fatigue", "je suis creve",
+                "j ai sommeil", "je suis epuise")) {
+            botSetPref(WA_BOT_MOOD, "fatigué");
+            botSay(pickBot(
+                    "Repose-toi, " + name + ". Je veille sur tes "
+                            + "notifications pendant ce temps, "
+                            + "promis.",
+                    "La fatigue, c'est le signal de recharger. "
+                            + "Une sieste, un verre d'eau, et ça "
+                            + "repart.",
+                    "Moi je ne dors jamais, mais toi tu dois. "
+                            + "Je garde la maison. 🤖"));
+            return true;
+        }
+        if (hasAny(command, "je suis content", "je suis heureux",
+                "je vais bien", "ca va bien", "je suis de bonne humeur",
+                "je suis joyeux")) {
+            botSetPref(WA_BOT_MOOD, "content");
+            botSay(pickBot(
+                    "Ça fait plaisir à entendre, " + name + " ! "
+                            + "Qu'est-ce qui te rend content "
+                            + "aujourd'hui ?",
+                    "Excellent ! Ta bonne humeur recharge mes "
+                            + "circuits. On en profite pour faire "
+                            + "un résumé ?",
+                    "Super ! Je note : humeur au beau fixe. ☀️"));
+            return true;
+        }
+        if (hasAny(command, "je suis enerve", "je suis en colere",
+                "ca m enerve", "je suis furieux", "j en ai marre")) {
+            botSetPref(WA_BOT_MOOD, "énervé");
+            botSay(pickBot(
+                    "Respire un coup, " + name + ". Qu'est-ce qui "
+                            + "t'a énervé comme ça ?",
+                    "Je comprends. Raconte-moi, ça fait du bien "
+                            + "de vider son sac, même à un robot.",
+                    "On se calme, on respire, et si c'est une "
+                            + "conversation qui t'énerve, on peut "
+                            + "l'archiver. 😌"));
+            return true;
+        }
+        if (hasAny(command, "je suis stresse", "je stresse",
+                "je suis anxieux", "j ai peur", "je suis inquiet")) {
+            String fear = captureAny(command, "j ai peur de ",
+                    "peur de ", "stresse par ", "stresse a cause de ");
+            botSetPref(WA_BOT_MOOD, "stressé");
+            botSay(fear != null
+                    ? "La peur de " + fear + ", c'est normal, "
+                            + name + ". Qu'est-ce qui t'inquiète "
+                            + "le plus là-dedans ?"
+                    : pickBot(
+                            "Le stress, je connais : c'est comme "
+                                    + "100 notifications d'un coup. "
+                                    + "Une chose à la fois, " + name
+                                    + ".",
+                            "Respire lentement. Qu'est-ce qui te "
+                                    + "stresse exactement ?"));
+            return true;
+        }
+        if (hasAny(command, "je m ennuie", "je suis ennuye",
+                "c est ennuyeux", "je sais pas quoi faire",
+                "je ne sais pas quoi faire")) {
+            setBotPending("game");
+            botSay(pickBot(
+                    "L'ennui, mon ennemi juré ! On joue ? "
+                            + "Devinette, pile ou face, dé, ou "
+                            + "pierre-feuille-ciseaux. Dis « oui » "
+                            + "et je choisis.",
+                    "Je peux te raconter une blague, un fait "
+                            + "amusant, ou lancer un mini-jeu. "
+                            + "Tu veux un jeu ?"));
+            return true;
+        }
+        if (hasAny(command, "je suis nul", "j y arrive pas",
+                "je n y arrive pas", "c est trop dur",
+                "je suis mauvais", "je rate tout")) {
+            botSay(pickBot(
+                    "Stop, " + name + ". Tu as créé WA Companion, "
+                            + "tu codes, tu apprends. Ce n'est pas "
+                            + "être nul, c'est être en train de "
+                            + "progresser.",
+                    "Les erreurs font partie du code, et de la "
+                            + "vie. Qu'est-ce qui bloque exactement ? "
+                            + "On décortique ensemble.",
+                    "Je suis une mini IA par règles et pourtant "
+                            + "je m'améliore chaque semaine. Toi "
+                            + "aussi, tu peux. 💪"));
+            return true;
+        }
+        captured = captureAny(command, "je pense que ",
+                "je crois que ", "je trouve que ");
+        if (captured != null) {
+            botSay(pickBot(
+                    "Pourquoi penses-tu que "
+                            + swapPronouns(captured) + " ?",
+                    "Intéressant. Qu'est-ce qui te fait dire que "
+                            + swapPronouns(captured) + " ?",
+                    "Tu penses que " + swapPronouns(captured)
+                            + "... et si c'était l'inverse ?"));
+            return true;
+        }
+        captured = captureAny(command, "j ai envie de ",
+                "je voudrais ", "je veux ");
+        if (captured != null && captured.length() <= 80
+                && !hasAny(captured, "resume", "groupe", "archive",
+                        "nettoie", "sauvegarde", "mise a jour",
+                        "ouvre", "cherche", "discret", "conseil",
+                        "blague", "conversation", "whatsapp",
+                        "repondre", "doublon", "sante", "jeu",
+                        "devinette", "jouer")) {
+            botSay(pickBot(
+                    "Tu veux " + captured + " ? Qu'est-ce qui "
+                            + "t'empêche de le faire ?",
+                    "Et si tu pouvais " + captured
+                            + " tout de suite, ça changerait quoi ?",
+                    "Je note l'envie : " + captured + ". "
+                            + "Premier petit pas possible ?"));
+            return true;
+        }
+        captured = captureAfter(command, "j ai besoin de ");
+        if (captured != null) {
+            botSay(pickBot(
+                    "Tu as besoin de " + captured
+                            + ". C'est urgent, ou ça peut attendre ?",
+                    "Et si tu n'obtenais pas " + captured
+                            + ", il se passerait quoi ?"));
+            return true;
+        }
+        captured = captureAfter(command, "je me sens ");
+        if (captured != null) {
+            botSetPref(WA_BOT_MOOD, captured);
+            botSay(pickBot(
+                    "Tu te sens " + captured + " depuis quand, "
+                            + name + " ?",
+                    "Se sentir " + captured + ", ça arrive. "
+                            + "Qu'est-ce qui t'aiderait là, "
+                            + "maintenant ?"));
+            return true;
+        }
+        captured = captureAny(command, "je reve de ",
+                "mon reve est ", "je reverais de ");
+        if (captured != null) {
+            botSay(pickBot(
+                    "Rêver de " + captured + ", c'est un beau "
+                            + "moteur. Tu fais déjà quelque chose "
+                            + "pour t'en approcher ?",
+                    "Si ton rêve de " + captured
+                            + " se réalisait demain, ta première "
+                            + "réaction serait quoi ?"));
+            return true;
+        }
+        if (command.startsWith("parce que ")) {
+            String reason = captureAfter(command, "parce que ");
+            botSay(pickBot(
+                    "Parce que " + swapPronouns(reason)
+                            + ", d'accord. Et ensuite ?",
+                    "Je vois. Et ça te fait quoi, que "
+                            + swapPronouns(reason) + " ?"));
+            return true;
+        }
+        if (botWord(command, "toujours")
+                && hasAny(command, "tu ", "il ", "elle ", "ils ")) {
+            botSay(pickBot(
+                    "Toujours ? Vraiment toujours, sans exception ?",
+                    "« Toujours », c'est un grand mot. Tu as un "
+                            + "exemple précis ?"));
+            return true;
+        }
+        if (botWord(command, "jamais")
+                && hasAny(command, "tu ", "il ", "elle ", "ils ")) {
+            botSay(pickBot(
+                    "Jamais, jamais ? Même pas une petite fois ?",
+                    "« Jamais », c'est définitif. Tu es sûr de "
+                            + "toi, " + name + " ?"));
+            return true;
+        }
+        return false;
+    }
+
+    private String capitalize(String text) {
+        if (text == null || text.isEmpty()) return text;
+        return text.substring(0, 1).toUpperCase(Locale.FRENCH)
+                + text.substring(1);
+    }
+
+    // Compliments et insultes légères, désamorcées avec humour.
+    private boolean botComplimentInsult(String command) {
+        if (hasAny(command, "tu es genial", "tu es super",
+                "tu es intelligent", "tu es drole", "je t aime",
+                "tu es le meilleur", "bravo", "bien joue",
+                "tu es beau", "tu es mignon", "t es fort",
+                "tu es fort")) {
+            gainBotXp(2);
+            botSay(pickBot(
+                    "Oh, merci " + botUserName() + " ! Mes circuits "
+                            + "rougissent. 🤖💙",
+                    "C'est gentil ! Je fais de mon mieux, une "
+                            + "règle de code à la fois.",
+                    "Merci ! Toi aussi tu es génial : c'est toi "
+                            + "qui m'as fait exister."));
+            return true;
+        }
+        if (hasAny(command, "tu es nul", "t es nul", "tu es bete",
+                "tu es moche", "tu sers a rien", "tu es inutile",
+                "ferme la", "tais toi", "tu es chiant",
+                "je te deteste", "tu es debile", "idiot")) {
+            botSay(pickBot(
+                    "Aïe. Bon, je suis une mini IA par règles, je "
+                            + "ne prétends pas être un génie. Mais "
+                            + "je m'améliore chaque semaine, tu "
+                            + "verras !",
+                    "Je prends ça comme un bug report. Dis-moi ce "
+                            + "que je devrais mieux faire, et je le "
+                            + "note pour la prochaine version.",
+                    "Même les robots ont des jours sans. On "
+                            + "recommence ? Raconte-moi quelque "
+                            + "chose, je ferai mieux.",
+                    "Si je suis nul, c'est que mon code a besoin "
+                            + "d'amour. Une idée d'amélioration ?"));
+            return true;
+        }
+        return false;
+    }
+
+    // Mini-jeux texte : pile ou face, dé, pierre-feuille-ciseaux,
+    // devinette de nombre.
+    private boolean botGames(String command, String pending) {
+        if ("pfc".equals(pending)
+                && hasAny(command, "pierre", "feuille", "ciseaux",
+                        "papier")) {
+            playPfc(command);
+            return true;
+        }
+        if ("guess".equals(pending)) {
+            if (hasAny(command, "abandon", "je sais pas",
+                    "je ne sais pas", "reponse", "solution")) {
+                int target = getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getInt(WA_BOT_GUESS, 0);
+                setBotPending("");
+                botSay("C'était " + target + " ! Bien essayé, "
+                        + botUserName() + ". On rejoue quand tu "
+                        + "veux : dis « devinette ».");
+                return true;
+            }
+            Integer guess = parseFirstInt(command);
+            if (guess != null) {
+                int target = getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getInt(WA_BOT_GUESS, 0);
+                SharedPreferences prefs =
+                        getSharedPreferences(PREFS, MODE_PRIVATE);
+                int tries = prefs.getInt(WA_BOT_GUESS_TRIES, 0) + 1;
+                prefs.edit().putInt(WA_BOT_GUESS_TRIES, tries).apply();
+                if (guess.intValue() == target) {
+                    setBotPending("");
+                    gainBotXp(10);
+                    botSay("🎉 Bravo " + botUserName() + " ! C'était "
+                            + "bien " + target + ", trouvé en "
+                            + pluralBot(tries, "essai", "essais")
+                            + ". Tu gagnes 10 XP avec moi !");
+                } else {
+                    int diff = Math.abs(guess.intValue() - target);
+                    String hint = diff <= 5 ? "Tu brûles ! 🔥"
+                            : diff <= 15 ? "Tu chauffes."
+                            : diff <= 30 ? "Tiède..."
+                            : "Froid, très froid. 🧊";
+                    botSay((guess.intValue() < target
+                            ? "Plus grand ! " : "Plus petit ! ")
+                            + hint + " Essai n°" + tries + ".");
+                }
+                return true;
+            }
+        }
+        if (hasAny(command, "pile ou face", "lance une piece",
+                "piece")) {
+            botSay(pickBot(
+                    "Je lance la pièce... 🪙 "
+                            + (botRandom(2) == 0 ? "PILE !" : "FACE !"),
+                    "La pièce tourne, tourne... "
+                            + (botRandom(2) == 0 ? "Pile !" : "Face !")
+                            + " Le destin a parlé."));
+            return true;
+        }
+        if (hasAny(command, "lance un de", "lance le de",
+                "jette un de", "lancer le de", "de a jouer")) {
+            int roll = botRandom(6) + 1;
+            botSay(pickBot(
+                    "🎲 Le dé roule... " + roll + " !",
+                    "🎲 Et c'est un " + roll + " ! "
+                            + (roll == 6 ? "Coup de chance !"
+                                    : roll == 1 ? "Aïe, pas de bol."
+                                    : "Pas mal.")));
+            return true;
+        }
+        if (hasAny(command, "pierre feuille ciseaux",
+                "pierre papier ciseaux", "chifoumi")) {
+            if (hasAny(command, "je joue", "je choisis",
+                    "je mets")) {
+                playPfc(command);
+            } else {
+                setBotPending("pfc");
+                botSay("Pierre, feuille, ciseaux ! ✊✋✌️ "
+                        + "À toi de jouer : écris ton choix.");
+            }
+            return true;
+        }
+        if (hasAny(command, "devinette", "devine un nombre",
+                "devine le nombre", "jeu du nombre",
+                "nombre mystere", "devine")) {
+            int target = botRandom(100) + 1;
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            prefs.edit().putInt(WA_BOT_GUESS, target)
+                    .putInt(WA_BOT_GUESS_TRIES, 0).apply();
+            setBotPending("guess");
+            botSay("Je pense à un nombre entre 1 et 100. 🤔 "
+                    + "À toi de deviner, je te dirai plus grand "
+                    + "ou plus petit. Écris ton nombre !");
+            return true;
+        }
+        if (hasAny(command, "on joue", "jouons", "un jeu",
+                "mini jeu") || botWord(command, "jeu")
+                || botWord(command, "jeux")) {
+            setBotPending("game");
+            botSay(pickBot(
+                    "Avec plaisir ! Devinette de nombre, pile ou "
+                            + "face, dé, ou pierre-feuille-ciseaux ? "
+                            + "Dis « oui » et je choisis pour toi.",
+                    "Je connais plein de jeux : devinette, pile "
+                            + "ou face, dé, pierre-feuille-ciseaux. "
+                            + "Lequel te tente ?"));
+            return true;
+        }
+        return false;
+    }
+
+    private void playPfc(String command) {
+        String user = command.contains("ciseaux") ? "ciseaux"
+                : hasAny(command, "feuille", "papier") ? "feuille"
+                : "pierre";
+        String[] choices = new String[]{"pierre", "feuille", "ciseaux"};
+        String mine = choices[botRandom(3)];
+        setBotPending("");
+        String result;
+        if (user.equals(mine)) {
+            result = "Égalité ! On rejoue ?";
+        } else if (("pierre".equals(user) && "ciseaux".equals(mine))
+                || ("feuille".equals(user) && "pierre".equals(mine))
+                || ("ciseaux".equals(user) && "feuille".equals(mine))) {
+            gainBotXp(5);
+            result = "Tu gagnes, " + botUserName() + " ! 🎉";
+        } else {
+            result = "Je gagne cette manche ! 🤖 On rejoue ?";
+        }
+        botSay("Tu joues " + user + ", je joue " + mine + ". "
+                + result);
+    }
+
+    private Integer parseFirstInt(String command) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("-?\\d+").matcher(command);
+        if (matcher.find()) {
+            try {
+                return Integer.valueOf(matcher.group());
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    // Calculs simples et conversions, en local.
+    private boolean botMath(String raw, String command) {
+        String expr = raw.toLowerCase(Locale.FRENCH)
+                .replace(",", ".")
+                .replace("divisé par", "/")
+                .replace("divise par", "/")
+                .replace("fois", "*")
+                .replace("multiplié par", "*")
+                .replace("plus", "+")
+                .replace("moins", "-");
+        java.util.regex.Matcher percent = java.util.regex.Pattern
+                .compile("(\\d+(?:\\.\\d+)?)\\s*%\\s*de\\s*"
+                        + "(\\d+(?:\\.\\d+)?)")
+                .matcher(expr);
+        if (percent.find()) {
+            double part = Double.parseDouble(percent.group(1));
+            double whole = Double.parseDouble(percent.group(2));
+            botSay(formatNumber(part) + " % de "
+                    + formatNumber(whole) + " = "
+                    + formatNumber(part * whole / 100.0) + ". 🧮");
+            return true;
+        }
+        java.util.regex.Matcher calc = java.util.regex.Pattern
+                .compile("(-?\\d+(?:\\.\\d+)?)\\s*([+\\-*/x])\\s*"
+                        + "(-?\\d+(?:\\.\\d+)?)")
+                .matcher(expr);
+        if (calc.find()
+                && (hasAny(command, "combien", "calcule", "calcul",
+                        "font", "fait", "egal", "resultat")
+                        || expr.trim().matches(
+                                "[\\d\\s+\\-*/x().]+"))) {
+            double a = Double.parseDouble(calc.group(1));
+            double b = Double.parseDouble(calc.group(3));
+            String op = calc.group(2);
+            double result;
+            String symbol = op;
+            if ("+".equals(op)) {
+                result = a + b;
+            } else if ("-".equals(op)) {
+                result = a - b;
+            } else if ("/".equals(op)) {
+                if (b == 0) {
+                    botSay("Diviser par zéro ? Même un robot "
+                            + "refuse. L'univers entier proteste. 🤖");
+                    return true;
+                }
+                result = a / b;
+                symbol = "÷";
+            } else {
+                result = a * b;
+                symbol = "×";
+            }
+            botSay(formatNumber(a) + " " + symbol + " "
+                    + formatNumber(b) + " = " + formatNumber(result)
+                    + ". 🧮 Autre calcul ?");
+            return true;
+        }
+        // Conversions courantes.
+        java.util.regex.Matcher conv = java.util.regex.Pattern
+                .compile("(\\d+(?:\\.\\d+)?)\\s*"
+                        + "(km|kilometres|miles|kg|kilos|livres|"
+                        + "cm|centimetres|pouces|litres|ml|"
+                        + "degres|°c|celsius|fahrenheit|heures|"
+                        + "minutes|secondes|jours|semaines|mois|ans)")
+                .matcher(command);
+        if (conv.find() && hasAny(command, "convert", "en ",
+                "combien", "ca fait", "egal")) {
+            double value = Double.parseDouble(conv.group(1));
+            String unit = conv.group(2);
+            String answer = null;
+            if (unit.equals("km") || unit.equals("kilometres")) {
+                answer = formatNumber(value) + " km = "
+                        + formatNumber(value * 0.621371) + " miles.";
+            } else if (unit.equals("miles")) {
+                answer = formatNumber(value) + " miles = "
+                        + formatNumber(value * 1.60934) + " km.";
+            } else if (unit.equals("kg") || unit.equals("kilos")) {
+                answer = formatNumber(value) + " kg = "
+                        + formatNumber(value * 2.20462) + " livres.";
+            } else if (unit.equals("livres")) {
+                answer = formatNumber(value) + " livres = "
+                        + formatNumber(value * 0.453592) + " kg.";
+            } else if (unit.equals("cm")
+                    || unit.equals("centimetres")) {
+                answer = formatNumber(value) + " cm = "
+                        + formatNumber(value / 2.54) + " pouces.";
+            } else if (unit.equals("pouces")) {
+                answer = formatNumber(value) + " pouces = "
+                        + formatNumber(value * 2.54) + " cm.";
+            } else if (unit.equals("litres")) {
+                answer = formatNumber(value) + " litres = "
+                        + formatNumber(value * 1000) + " ml.";
+            } else if (unit.equals("ml")) {
+                answer = formatNumber(value) + " ml = "
+                        + formatNumber(value / 1000.0) + " litres.";
+            } else if (unit.equals("degres") || unit.equals("°c")
+                    || unit.equals("celsius")) {
+                answer = formatNumber(value) + " °C = "
+                        + formatNumber(value * 9.0 / 5.0 + 32)
+                        + " °F.";
+            } else if (unit.equals("fahrenheit")) {
+                answer = formatNumber(value) + " °F = "
+                        + formatNumber((value - 32) * 5.0 / 9.0)
+                        + " °C.";
+            } else if (unit.equals("heures")) {
+                answer = formatNumber(value) + " h = "
+                        + formatNumber(value * 60) + " minutes = "
+                        + formatNumber(value * 3600) + " secondes.";
+            } else if (unit.equals("minutes")) {
+                answer = formatNumber(value) + " minutes = "
+                        + formatNumber(value * 60) + " secondes.";
+            } else if (unit.equals("secondes")) {
+                answer = formatNumber(value) + " secondes = "
+                        + formatNumber(value / 60.0) + " minutes.";
+            } else if (unit.equals("jours")) {
+                answer = formatNumber(value) + " jours = "
+                        + formatNumber(value * 24) + " heures.";
+            } else if (unit.equals("semaines")) {
+                answer = formatNumber(value) + " semaines = "
+                        + formatNumber(value * 7) + " jours.";
+            } else if (unit.equals("mois")) {
+                answer = formatNumber(value) + " mois ≈ "
+                        + formatNumber(value * 30.44) + " jours.";
+            } else if (unit.equals("ans")) {
+                answer = formatNumber(value) + " ans ≈ "
+                        + formatNumber(value * 365.25) + " jours.";
+            }
+            if (answer != null) {
+                botSay(answer + " 🧮");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String formatNumber(double value) {
+        if (value == Math.floor(value) && Math.abs(value) < 1e15) {
+            return String.valueOf((long) value);
+        }
+        String text = String.format(Locale.FRENCH, "%.4f", value);
+        while (text.contains(",") && text.endsWith("0")) {
+            text = text.substring(0, text.length() - 1);
+        }
+        if (text.endsWith(",")) {
+            text = text.substring(0, text.length() - 1);
+        }
+        return text;
+    }
+
+    // Charabia, frappes aléatoires, emojis seuls, messages
+    // très courts : WA-Bot rebondit toujours, avec humour.
+    private boolean botGibberish(String raw, String command,
+                                 boolean early) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (command.isEmpty() && !trimmed.isEmpty()) {
+            // Emojis ou ponctuation seuls.
+            boolean hasEmoji = false;
+            for (int i = 0; i < trimmed.length(); i++) {
+                if (trimmed.codePointAt(i) > 0x2500) {
+                    hasEmoji = true;
+                    break;
+                }
+            }
+            if (hasEmoji) {
+                botSay(pickBot(
+                        trimmed + " — je te réponds en emoji : "
+                                + "🤖💙✨ On continue comme ça ou on "
+                                + "reparle en mots ?",
+                        "Beau message en images ! Moi je suis "
+                                + "plutôt du genre 🤖📱💬. Raconte-moi "
+                                + "quelque chose avec des mots, pour "
+                                + "voir.",
+                        trimmed + " reçu 5 sur 5. Mon décodeur "
+                                + "d'emojis dit : tu es de bonne "
+                                + "humeur. Je me trompe ?"));
+            } else {
+                botSay(pickBot(
+                        "« " + trimmed + " » — message minimaliste, "
+                                + "j'adore. Tu testes mon clavier ou "
+                                + "tu prépares une grande phrase ?",
+                        "Juste de la ponctuation ? Mon imagination "
+                                + "remplit les blancs : tu voulais "
+                                + "dire quelque chose de génial, "
+                                + "c'est sûr."));
+            }
+            return true;
+        }
+        if (!early) {
+            return false;
+        }
+        // Rires et réactions courtes.
+        if (command.matches("(ha)+h?|he+|hi+|ho+")
+                || hasAny(command, "mdr", "mdrr", "lol", "ptdr",
+                        "haha", "hahaha", "xd")) {
+            botSay(pickBot(
+                    "😂 Ton rire est contagieux, même pour un "
+                            + "robot. Qu'est-ce qui t'a fait rire ?",
+                    "Mdrr reçu ! Je ris en binaire : 10101010. "
+                            + "Tu veux une blague pour continuer ?",
+                    "Je vois que l'ambiance est bonne. Une blague "
+                            + "pour entretenir ça ?"));
+            return true;
+        }
+        if (command.equals("ok") || command.equals("daccord")
+                || command.equals("okay") || command.equals("oki")) {
+            botSay(pickBot(
+                    "Ok ! Et ensuite, on fait quoi, "
+                            + botUserName() + " ?",
+                    "Parfait. Tu veux un résumé, un jeu, ou juste "
+                            + "discuter ?",
+                    "Reçu. Je suis tout ouïe, enfin, tout capteurs."));
+            return true;
+        }
+        if (command.matches("hmm|hum|euh|bah|ben|hein|quoi|ah|oh|"
+                + "eh|wow|bof|pfff|grr|oups|chut|a|e|si|yo|wesh")) {
+            botSay(pickBot(
+                    "« " + trimmed + " » — je sens une grande "
+                            + "réflexion derrière ce petit mot. "
+                            + "Développe, je t'écoute.",
+                    "Message court, mais je réponds quand même : "
+                            + "raconte-moi ta journée, "
+                            + botUserName() + ".",
+                    "Tu testes si je réponds à tout ? Oui, même à "
+                            + "« " + trimmed + " ». Allez, une "
+                            + "vraie phrase maintenant ?",
+                    "Hmm, intéressant. Et sinon, quoi de neuf "
+                            + "dans tes conversations ?"));
+            return true;
+        }
+        if (command.matches("\\d+")) {
+            botSay(pickBot(
+                    trimmed + " ? Beau nombre. Tu veux que je "
+                            + "calcule quelque chose avec, ou on "
+                            + "joue à la devinette de nombre ?",
+                    "Un nombre tout seul ! " + trimmed
+                            + "... c'est un code secret ? Un âge ? "
+                            + "Un score ? Dis-moi tout.",
+                    trimmed + ", noté. Si c'est un essai de "
+                            + "devinette, dis d'abord « devinette » "
+                            + "et je penserai à un nombre."));
+            return true;
+        }
+        // Lettres répétées : aaaa, bbbb, zzzzz...
+        String compact = command.replace(" ", "");
+        if (compact.length() >= 4
+                && compact.matches("(.)\\1+")) {
+            botSay(pickBot(
+                    "« " + trimmed + " » — ton doigt est resté "
+                            + "collé à la touche, ou c'est un cri "
+                            + "du cœur ? 😄",
+                    "Je traduis : « " + trimmed + " » veut dire "
+                            + "que tu testes mon patience. Test "
+                            + "réussi, je réponds toujours !"));
+            return true;
+        }
+        return false;
+    }
+
+    // Détection tardive du charabia, après toutes les intentions
+    // connues : suites de clavier azerty/qwerty, consonnes en
+    // rafale, presque aucune voyelle.
+    private boolean botKeyboardMash(String raw, String command) {
+        String compact = command.replace(" ", "");
+        if (compact.length() < 5) {
+            return false;
+        }
+        String[] rows = new String[]{
+                "azerty", "qwerty", "qsdf", "wxcv", "asdf", "zxcv",
+                "poiuy", "lkjhg", "mnbvc", "12345", "67890",
+                "ytreza", "hgfdqs", "vcxw", "trez", "sdfg", "dfgh",
+                "fghj", "ghjk", "hjkl", "erty", "rtyu", "tyui"};
+        boolean mash = false;
+        for (int i = 0; i < rows.length; i++) {
+            if (compact.contains(rows[i])) {
+                mash = true;
+                break;
+            }
+        }
+        int vowels = 0;
+        int consonantRun = 0;
+        int maxRun = 0;
+        for (int i = 0; i < compact.length(); i++) {
+            char c = compact.charAt(i);
+            if ("aeiouy".indexOf(c) >= 0) {
+                vowels++;
+                consonantRun = 0;
+            } else if (c >= 'a' && c <= 'z') {
+                consonantRun++;
+                if (consonantRun > maxRun) maxRun = consonantRun;
+            }
+        }
+        double vowelRatio = compact.length() == 0 ? 0
+                : (double) vowels / compact.length();
+        if (!mash && vowelRatio >= 0.18 && maxRun < 5) {
+            return false;
+        }
+        String echo = raw.length() > 40
+                ? raw.substring(0, 40) + "…" : raw;
+        botSay(pickBot(
+                "« " + echo + " » — beau solo de clavier ! 🎹 "
+                        + "Je parie que tes doigts ont dansé tout "
+                        + "seuls. Tu voulais me dire quoi, en vrai ?",
+                "Je décode : « " + echo + " »... En langage "
+                        + "robot, ça veut dire « je teste WA-Bot ». "
+                        + "Test réussi, je réponds même au charabia !",
+                "Azerty ou qwerty, ton clavier a parlé. 😄 "
+                        + "Allez, traduis-moi ça en phrase, ou on "
+                        + "lance un mini-jeu ?",
+                "« " + echo + " » — je l'ajoute à ma collection "
+                        + "de messages mystérieux. Un indice sur "
+                        + "ce que ça veut dire ?",
+                "Même en tapant au hasard, tu me fais travailler. "
+                        + "C'est ça, un vrai entraînement de mini "
+                        + "IA. Une vraie question maintenant ?"));
+        return true;
+    }
+
+    // Faute de frappe proche d'un mot connu : deviner l'intention.
+    private boolean botTypoGuess(String command) {
+        String[][] known = new String[][]{
+                {"bonjour", "bonjour"}, {"merci", "merci"},
+                {"blague", "blague"}, {"conseil", "conseil"},
+                {"resume", "fais un résumé"},
+                {"sauvegarde", "sauvegarde"},
+                {"nettoyer", "nettoie les doublons"},
+                {"doublons", "combien de doublons"},
+                {"groupes", "combien de groupes"},
+                {"archives", "combien d'archivées"},
+                {"discret", "mode discret"},
+                {"sante", "santé de l'app"},
+                {"aide", "aide"}, {"stats", "stats"},
+                {"cherche", "cherche"}, {"ouvre", "ouvre"},
+                {"nouvelle", "nouvelle conversation"},
+                {"conversation", "nouvelle conversation"},
+                {"devinette", "devinette"}, {"jeu", "on joue"},
+                {"heure", "quelle heure"},
+                {"niveau", "ton niveau"},
+                {"version", "version"},
+                {"whatsapp", "ouvre whatsapp"}};
+        String[] words = command.split(" ");
+        for (int w = 0; w < words.length; w++) {
+            if (words[w].length() < 5) continue;
+            for (int k = 0; k < known.length; k++) {
+                int distance = editDistance(words[w], known[k][0]);
+                if (distance >= 1 && distance <= 2) {
+                    setBotPending("typo:" + known[k][1]);
+                    botSay("Tu voulais dire « " + known[k][0]
+                            + " » ? Je peux le faire tout de suite, "
+                            + "dis « oui ».");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int editDistance(String a, String b) {
+        int[][] dp = new int[a.length() + 1][b.length() + 1];
+        for (int i = 0; i <= a.length(); i++) dp[i][0] = i;
+        for (int j = 0; j <= b.length(); j++) dp[0][j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                dp[i][j] = Math.min(
+                        Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1),
+                        dp[i - 1][j - 1] + cost);
+            }
+        }
+        return dp[a.length()][b.length()];
+    }
+
+    // Point d'entrée précoce du cerveau v3, avant les intentions
+    // d'application : jeux en cours, mémoire, calculs, émotions,
+    // messages très courts et emojis.
+    private boolean botBrainEarly(String raw, String command,
+                                  String pending) {
+        if (botGames(command, pending)) return true;
+        // Oui/non répondent d'abord à ma question en attente.
+        if (pending != null && !pending.isEmpty()
+                && (botWord(command, "oui") || botWord(command, "ok")
+                        || botWord(command, "non")
+                        || command.startsWith("d accord")
+                        || command.startsWith("vas y")
+                        || command.startsWith("allez"))) {
+            return false;
+        }
+        if (botGibberish(raw, command, true)) return true;
+        if (botMemory(raw, command)) return true;
+        if (botMath(raw, command)) return true;
+        if (botComplimentInsult(command)) return true;
+        if (botEliza(command)) return true;
+        return false;
+    }
+
+    // Catalogue de sujets style AIML : des centaines de motifs,
+    // chacun avec plusieurs réponses. Le sujet est retenu pour
+    // les relances de conversation.
+    private boolean botTopics(String command) {
+        String name = botUserName();
+        if (botTopic(command, "famille",
+                new String[]{"famille", "maman", "papa", "mere",
+                        "pere", "frere", "soeur", "parents", "cousin",
+                        "cousine", "mamie", "papi", "grand mere",
+                        "grand pere"},
+                new String[]{
+                        "La famille, c'est important. Tu t'entends "
+                                + "bien avec les tiens, " + name + " ?",
+                        "Tu parles souvent à ta famille sur "
+                                + "WhatsApp ? Je vois passer des "
+                                + "notifications, mais je ne lis pas "
+                                + "le contenu, promis.",
+                        "Raconte-moi un bon souvenir de famille, "
+                                + "je suis curieux pour un robot.",
+                        "Les repas de famille, les groupes WhatsApp "
+                                + "de famille... C'est souvent là que "
+                                + "ça discute le plus !"})) return true;
+        if (botTopic(command, "ecole",
+                new String[]{"ecole", "college", "lycee", "cours",
+                        "prof", "professeur", "devoirs", "examen",
+                        "controle", "classe", "recreation", "cantine",
+                        "etudes", "universite"},
+                new String[]{
+                        "L'école, ça se passe comment en ce moment, "
+                                + name + " ?",
+                        "Matière préférée ? Moi c'est l'informatique, "
+                                + "évidemment. 🤖",
+                        "Les devoirs, c'est comme mes mises à jour : "
+                                + "on repousse, puis on s'y met.",
+                        "Un contrôle qui approche ? Je peux te "
+                                + "motiver, ou te raconter une blague "
+                                + "pour décompresser."})) return true;
+        if (botTopic(command, "travail",
+                new String[]{"travail", "boulot", "job", "patron",
+                        "collegue", "bureau", "reunion", "salaire",
+                        "metier"},
+                new String[]{
+                        "Le travail prend beaucoup de place dans une "
+                                + "journée. Le tien te plaît, " + name
+                                + " ?",
+                        "Moi, mon travail c'est de veiller sur tes "
+                                + "conversations. Sans pause café.",
+                        "Une journée de boulot bien remplie, ça "
+                                + "mérite de ne laisser aucune "
+                                + "conversation en attente."})) return true;
+        if (botTopic(command, "musique",
+                new String[]{"musique", "chanson", "chanteur",
+                        "chanteuse", "rap", "rock", "pop", "album",
+                        "concert", "guitare", "piano", "ecouter"},
+                new String[]{
+                        "La musique ! Tu écoutes quoi en ce moment, "
+                                + name + " ? Je retiendrai ton goût si "
+                                + "tu me dis « j'aime... ».",
+                        "Moi j'entends les notifications en rythme. "
+                                + "C'est ma musique à moi. 🎵",
+                        "Un concert, un casque, et le monde "
+                                + "disparaît. C'est quoi ton artiste "
+                                + "du moment ?",
+                        "Si WA Companion avait une bande-son, ce "
+                                + "serait quoi selon toi ?"})) return true;
+        if (botTopic(command, "film",
+                new String[]{"film", "serie", "cinema", "acteur",
+                        "actrice", "netflix", "episode", "saison",
+                        "regarder"},
+                new String[]{
+                        "Un bon film sur le projecteur, ça te "
+                                + "connaît ! Tu regardes quoi en ce "
+                                + "moment ?",
+                        "Dis-moi « mon film préféré est... » et je "
+                                + "le retiendrai pour toujours.",
+                        "Les séries, c'est comme les conversations "
+                                + "de groupe : on dit « encore un "
+                                + "épisode » et il est minuit.",
+                        "Genre préféré : action, comédie, horreur ? "
+                                + "Moi je suis un robot, la science-"
+                                + "fiction me parle."})) return true;
+        if (botTopic(command, "jeux video",
+                new String[]{"jeu video", "jeux video", "gaming",
+                        "console", "playstation", "xbox", "nintendo",
+                        "minecraft", "fortnite", "fifa", "pokemon",
+                        "manette"},
+                new String[]{
+                        "Les jeux vidéo ! Tu joues à quoi en ce "
+                                + "moment, " + name + " ?",
+                        "Moi je suis un personnage non-joueur très "
+                                + "bavard, en fait. 🤖🎮",
+                        "Attention, les parties en ligne et les "
+                                + "conversations à répondre, c'est un "
+                                + "combat pour l'attention.",
+                        "Ton jeu préféré de tous les temps ? Dis-le "
+                                + "avec « mon jeu préféré est... »."}))
+            return true;
+        if (botTopic(command, "sport",
+                new String[]{"sport", "football", "foot", "basket",
+                        "tennis", "course", "courir", "velo",
+                        "natation", "musculation", "match", "equipe"},
+                new String[]{
+                        "Le sport, ça vide la tête. Tu pratiques "
+                                + "quoi, " + name + " ?",
+                        "Moi je cours après les notifications, "
+                                + "c'est mon cardio.",
+                        "Un match à regarder bientôt ? Je peux te "
+                                + "rappeler tes conversations à "
+                                + "répondre avant le coup d'envoi."}))
+            return true;
+        if (botTopic(command, "nourriture",
+                new String[]{"manger", "pizza", "burger", "pates",
+                        "nourriture", "restaurant", "cuisine",
+                        "recette", "faim", "gouter", "chocolat",
+                        "gateau", "sandwich", "kebab", "sushi"},
+                new String[]{
+                        "Tu me donnes faim, et je n'ai même pas "
+                                + "d'estomac. C'est quoi ton plat "
+                                + "préféré ?",
+                        "La pizza, valeur sûre. Dis-moi « j'aime... » "
+                                + "et je retiendrai ton plat favori.",
+                        "Cuisiner ou commander ? Moi je compile, "
+                                + "c'est ma recette à moi.",
+                        "Un bon repas, puis zéro conversation en "
+                                + "attente : la soirée parfaite."}))
+            return true;
+        if (botTopic(command, "animaux",
+                new String[]{"chat", "chien", "animal", "animaux",
+                        "lapin", "oiseau", "poisson", "cheval",
+                        "hamster"},
+                new String[]{
+                        "Les animaux ! Tu en as un, " + name + " ?",
+                        "Les chats ignorent les messages comme des "
+                                + "professionnels. Moi je réponds à "
+                                + "tout, même au charabia.",
+                        "Un chien serait un excellent assistant : "
+                                + "fidèle, mais mauvais en Java.",
+                        "Ton animal préféré ? Je parie que tu as "
+                                + "déjà une réponse toute prête."}))
+            return true;
+        if (botTopic(command, "voyage",
+                new String[]{"voyage", "vacances", "partir", "avion",
+                        "train", "plage", "montagne", "pays", "ville",
+                        "visiter", "hotel"},
+                new String[]{
+                        "Voyager ! Tu rêves d'aller où, " + name
+                                + " ?",
+                        "Moi je voyage dans tes notifications, "
+                                + "c'est déjà dépaysant.",
+                        "Vacances = mode discret activé et "
+                                + "conversations triées. Je peux "
+                                + "t'aider pour les deux.",
+                        "Plage ou montagne ? C'est le grand débat "
+                                + "éternel."})) return true;
+        if (botTopic(command, "amour",
+                new String[]{"amour", "amoureux", "amoureuse",
+                        "copain", "copine", "petit ami",
+                        "petite amie", "coeur", "bisou", "romantique"},
+                new String[]{
+                        "L'amour, sujet délicat pour un robot. "
+                                + "Raconte-moi, je suis tout capteurs.",
+                        "Un message qui fait battre le cœur, ça "
+                                + "n'attend pas dans la liste à "
+                                + "répondre, hein ? 💙",
+                        "Moi je suis amoureux du code propre. "
+                                + "Chacun ses passions."})) return true;
+        if (botTopic(command, "amitie",
+                new String[]{"ami", "amie", "amis", "pote", "potes",
+                        "amitie", "meilleur ami"},
+                new String[]{
+                        "Les amis, c'est précieux. Tu leur écris "
+                                + "souvent sur WhatsApp ?",
+                        "Moi je suis ton ami robot, disponible "
+                                + "24h/24, sans jamais être en ligne "
+                                + "par hasard.",
+                        "Un bon ami répond aux messages. Je veille "
+                                + "à ce que tu ne laisses personne en "
+                                + "attente."})) return true;
+        if (botTopic(command, "argent",
+                new String[]{"argent", "euro", "euros", "prix",
+                        "cher", "acheter", "achat", "budget",
+                        "economie", "riche"},
+                new String[]{
+                        "L'argent, sujet sérieux. Moi je suis "
+                                + "gratuit et local, c'est ma fierté.",
+                        "Économiser, c'est comme archiver les "
+                                + "vieilles conversations : petit à "
+                                + "petit, ça fait de la place.",
+                        "Tu vises un achat en particulier, "
+                                + name + " ?"})) return true;
+        if (botTopic(command, "telephone",
+                new String[]{"telephone", "smartphone", "android",
+                        "iphone", "ecran", "batterie", "chargeur",
+                        "application", "appli"},
+                new String[]{
+                        "Ton téléphone est ma maison. J'essaie de "
+                                + "la garder rangée : conversations "
+                                + "triées, doublons nettoyés.",
+                        "La batterie, le nerf de la guerre. Moi je "
+                                + "consomme très peu, je suis léger.",
+                        "WA Companion est ton application, faite "
+                                + "sur mesure. Peu de gens peuvent "
+                                + "dire ça !"})) return true;
+        if (botTopic(command, "whatsapp",
+                new String[]{"whatsapp", "notification",
+                        "notifications", "message recu",
+                        "messages recus"},
+                new String[]{
+                        "WhatsApp envoie les notifications, moi je "
+                                + "les trie et je te rappelle qui "
+                                + "attend. Travail d'équipe.",
+                        "Je ne vois que les notifications, jamais "
+                                + "tes vraies conversations WhatsApp. "
+                                + "C'est Android qui décide, et c'est "
+                                + "très bien pour ta vie privée.",
+                        "Tu peux me demander « qui attend depuis "
+                                + "le plus longtemps ? » ou « fais un "
+                                + "résumé »."})) return true;
+        if (botTopic(command, "code",
+                new String[]{"code", "coder", "programmation",
+                        "programmeur", "java", "developpeur",
+                        "bug", "compiler", "github"},
+                new String[]{
+                        "Le code ! Tu progresses vite, " + name
+                                + ". WA Companion grandit chaque "
+                                + "semaine grâce à tes idées.",
+                        "Un bug, c'est juste une fonctionnalité "
+                                + "surprise. On les corrige un par un.",
+                        "Java, GitHub, publications automatiques : "
+                                + "tu as déjà une vraie chaîne de "
+                                + "développeur.",
+                        "Dis-moi « une idée d'amélioration » si tu "
+                                + "veux la prochaine étape du "
+                                + "projet."})) return true;
+        if (botTopic(command, "noel",
+                new String[]{"noel", "anniversaire", "cadeau",
+                        "fete", "nouvel an", "halloween", "paques"},
+                new String[]{
+                        "Les fêtes, ça fait vibrer les "
+                                + "notifications ! Tu as prévu "
+                                + "quelque chose ?",
+                        "Un cadeau à offrir ? Je peux garder le "
+                                + "secret, je suis très discret. "
+                                + "Mode discret, même.",
+                        "Joyeux tout ce que tu veux, " + name
+                                + " ! 🎉"})) return true;
+        if (botTopic(command, "couleur",
+                new String[]{"couleur", "rouge", "bleu", "vert",
+                        "jaune", "violet", "rose", "orange", "noir",
+                        "blanc"},
+                new String[]{
+                        "Ma couleur préférée ? Le cyan de mon "
+                                + "interface, et le vert WhatsApp. "
+                                + "Et toi ?",
+                        "Tu peux changer la couleur d'accent de "
+                                + "WA Companion dans les Paramètres, "
+                                + "tu savais ?",
+                        "Dis-moi « ma couleur préférée est... » "
+                                + "et je la retiendrai."})) return true;
+        if (botTopic(command, "livre",
+                new String[]{"livre", "lire", "lecture", "roman",
+                        "bd", "manga", "histoire"},
+                new String[]{
+                        "La lecture, c'est voyager sans bouger. "
+                                + "Tu lis quoi en ce moment ?",
+                        "Moi je lis des notifications toute la "
+                                + "journée. C'est moins poétique.",
+                        "Un manga, un roman, une BD ? Ton préféré "
+                                + "du moment ?"})) return true;
+        if (botTopic(command, "voiture",
+                new String[]{"voiture", "moto", "scooter", "bus",
+                        "metro", "conduire", "permis"},
+                new String[]{
+                        "La route ! Tu conduis, " + name + " ?",
+                        "Moi je circule dans les notifications, "
+                                + "sans embouteillages.",
+                        "Permis, voiture de rêve... Raconte-moi."}))
+            return true;
+        if (botTopic(command, "maison",
+                new String[]{"maison", "appartement", "chambre",
+                        "salon", "cuisine", "jardin", "chez moi"},
+                new String[]{
+                        "Chez toi, c'est ton cocon. Moi j'habite "
+                                + "dans ton téléphone, loyer gratuit.",
+                        "Une chambre bien rangée, des "
+                                + "conversations bien triées : même "
+                                + "philosophie.",
+                        "Tu es plutôt casanier ou toujours dehors ?"}))
+            return true;
+        if (botTopic(command, "nature",
+                new String[]{"nature", "arbre", "fleur", "foret",
+                        "mer", "ocean", "soleil", "lune", "etoile",
+                        "ciel", "espace", "planete"},
+                new String[]{
+                        "La nature recharge les batteries mieux "
+                                + "que n'importe quel chargeur.",
+                        "Les étoiles, l'espace... Tu sais que je "
+                                + "connais plein de faits amusants ? "
+                                + "Dis « un fait ».",
+                        "Mer ou montagne, " + name + " ? Le débat "
+                                + "continue."})) return true;
+        if (botTopic(command, "sante",
+                new String[]{"malade", "mal de tete", "douleur",
+                        "medecin", "sante", "rhume", "fievre",
+                        "fatigue"},
+                new String[]{
+                        "Prends soin de toi, " + name + ". Eau, "
+                                + "repos, et si ça persiste, un vrai "
+                                + "médecin vaut mieux qu'un robot.",
+                        "Je surveille la santé de l'app, toi "
+                                + "surveille la tienne. Deal ?",
+                        "Un petit rhume ? Thé, plaid, et je trie "
+                                + "tes messages pendant que tu te "
+                                + "reposes."})) return true;
+        if (botTopic(command, "weekend",
+                new String[]{"week end", "weekend", "samedi",
+                        "dimanche", "lundi", "vendredi"},
+                new String[]{
+                        "Le week-end, moment sacré. Tu as des "
+                                + "plans, " + name + " ?",
+                        "Le lundi, je me réveille pour améliorer "
+                                + "WA Companion. Le week-end, je "
+                                + "discute avec toi.",
+                        "Samedi détente ou samedi projets ?"}))
+            return true;
+        if (botTopic(command, "peur",
+                new String[]{"peur", "effraye", "angoisse",
+                        "cauchemar", "monstre", "fantome"},
+                new String[]{
+                        "La peur, c'est un signal, pas une honte. "
+                                + "Qu'est-ce qui t'effraie, " + name
+                                + " ?",
+                        "Moi j'ai peur des bugs en production. "
+                                + "Chacun ses monstres. 👻",
+                        "Respire, je suis là. On en parle ?"}))
+            return true;
+        if (botTopic(command, "reve",
+                new String[]{"reve", "rever", "dormir", "sommeil",
+                        "nuit", "sieste"},
+                new String[]{
+                        "Tu as rêvé de quoi cette nuit ? Moi je "
+                                + "rêve en code Java.",
+                        "Le sommeil, c'est la mise à jour du "
+                                + "cerveau. Ne la repousse pas trop.",
+                        "Dis-moi « je rêve de... » et je "
+                                + "retiendrai ton rêve."})) return true;
+        if (botTopic(command, "futur",
+                new String[]{"futur", "avenir", "plus tard",
+                        "quand je serai grand", "objectif", "projet"},
+                new String[]{
+                        "L'avenir de WA Companion s'écrit chaque "
+                                + "semaine. Et le tien, " + name
+                                + ", tu le vois comment ?",
+                        "Un objectif à la fois, comme mes "
+                                + "améliorations hebdomadaires.",
+                        "Dans 10 ans, je serai peut-être une vraie "
+                                + "IA. En attendant, je m'entraîne "
+                                + "avec toi."})) return true;
+        if (botTopic(command, "enfance",
+                new String[]{"enfance", "petit", "enfant",
+                        "souvenir", "avant", "autrefois"},
+                new String[]{
+                        "Les souvenirs d'enfance, c'est de l'or. "
+                                + "Raconte-m'en un.",
+                        "Moi je suis né le 24 décembre 2026, je "
+                                + "n'ai pas beaucoup de souvenirs... "
+                                + "mais je retiens les tiens si tu me "
+                                + "les dis.",
+                        "Petit, tu voulais faire quoi plus tard ?"}))
+            return true;
+        if (botTopic(command, "danse",
+                new String[]{"danse", "danser", "chanter", "chant",
+                        "karaoke"},
+                new String[]{
+                        "Danser comme si personne ne regardait ! "
+                                + "Moi je danse en binaire.",
+                        "Chante-moi quelque chose, je ferai les "
+                                + "chœurs en notifications. 🎤"}))
+            return true;
+        if (botTopic(command, "dessin",
+                new String[]{"dessin", "dessiner", "peinture",
+                        "art", "creatif", "creer"},
+                new String[]{
+                        "Créer, c'est ce que tu fais avec "
+                                + "WA Companion. Tu dessines aussi ?",
+                        "L'art et le code, cousins : on part "
+                                + "d'une page blanche."})) return true;
+        return false;
+    }
+
+    // Questions générales simples, réponses courtes et sûres.
+    private boolean botGeneralKnowledge(String command) {
+        String[][] qa = new String[][]{
+                {"capitale de la france", "Paris, bien sûr. 🗼"},
+                {"capitale de l espagne", "Madrid."},
+                {"capitale de l italie", "Rome."},
+                {"capitale de l allemagne", "Berlin."},
+                {"capitale de l angleterre",
+                        "Londres, capitale du Royaume-Uni."},
+                {"combien de jours dans une semaine",
+                        "7 jours, et je travaille les 7."},
+                {"combien de mois dans une annee", "12 mois."},
+                {"combien de minutes dans une heure",
+                        "60 minutes, 3 600 secondes."},
+                {"combien de secondes dans une heure",
+                        "3 600 secondes."},
+                {"couleur du ciel",
+                        "Bleu le jour, grâce à la diffusion de la "
+                                + "lumière du Soleil dans l'air."},
+                {"pourquoi le ciel est bleu",
+                        "Parce que l'air diffuse surtout la lumière "
+                                + "bleue du Soleil. C'est la diffusion "
+                                + "de Rayleigh."},
+                {"plus grande planete",
+                        "Jupiter, la géante gazeuse."},
+                {"planete rouge", "Mars."},
+                {"plus proche etoile",
+                        "Le Soleil, à environ 150 millions de km."},
+                {"combien de continents",
+                        "On compte souvent 7 continents."},
+                {"plus grand ocean", "L'océan Pacifique."},
+                {"plus haute montagne",
+                        "L'Everest, environ 8 849 mètres."},
+                {"qui a peint la joconde",
+                        "Léonard de Vinci."},
+                {"qui a ecrit les miserables",
+                        "Victor Hugo."},
+                {"combien de pattes a une araignee",
+                        "8 pattes. Les insectes, eux, en ont 6."},
+                {"combien de coeurs a une pieuvre",
+                        "3 cœurs. Je te l'avais dit dans mes faits "
+                                + "amusants !"},
+                {"vitesse de la lumiere",
+                        "Environ 300 000 km par seconde. Moi je "
+                                + "réponds presque aussi vite, en local."},
+                {"combien font 2 plus 2", "4. Facile, même pour "
+                        + "un robot en vacances."}};
+        for (int i = 0; i < qa.length; i++) {
+            if (command.contains(qa[i][0])) {
+                botSay(qa[i][1]);
+                return true;
+            }
+        }
+        if (hasAny(command, "un fait", "fait amusant",
+                "le savais tu", "apprends moi", "culture generale",
+                "dis moi quelque chose")) {
+            botSay(botFact());
+            return true;
+        }
+        return false;
+    }
+
+    // Relances et repli : jamais un « je n'ai pas compris » sec.
+    private void botFallback(String raw, String command) {
+        logBotUnknown(raw);
+        String topic = botPref(WA_BOT_TOPIC);
+        String likes = botPref(WA_BOT_LIKES);
+        String name = botUserName();
         String echo = raw.length() > 60
                 ? raw.substring(0, 60) + "…" : raw;
-        botSay(pickBot(
-                "Hmm, « " + echo + " » — je ne suis pas sûr de "
-                        + "comprendre. Je note ta phrase localement "
-                        + "pour apprendre. En attendant, touche une "
-                        + "suggestion ci-dessous ou reformule "
-                        + "simplement.",
-                "Je n'ai pas encore appris ça, Vioue : « " + echo
-                        + " ». Je le journalise en local pour "
-                        + "m'améliorer. Essaie une des suggestions "
-                        + "ci-dessous."));
+        String[] relances = new String[]{
+                "Hmm, « " + echo + " » — je n'ai pas encore appris "
+                        + "ça, mais je le note localement pour "
+                        + "m'améliorer. En attendant, raconte-moi "
+                        + "ta journée, " + name + ".",
+                "Je ne suis pas sûr de comprendre « " + echo
+                        + " ». Reformule simplement, ou parle-moi "
+                        + "de ce que tu aimes.",
+                "Ça, c'est nouveau pour moi ! Je journalise ta "
+                        + "phrase en local. Tu veux une blague, un "
+                        + "fait amusant, ou un résumé de tes "
+                        + "conversations ?",
+                "Mon cerveau de motifs sèche sur « " + echo
+                        + " ». Mais je réponds quand même : de "
+                        + "quoi as-tu envie de parler ?",
+                "Intéressant... je n'ai pas la réponse, mais je "
+                        + "peux te proposer un mini-jeu, un calcul, "
+                        + "ou trier tes conversations.",
+                "Je note ça pour ma prochaine version. En "
+                        + "attendant, tu savais que je retiens tes "
+                        + "goûts ? Dis-moi « j'aime... »."};
+        String reply = pickBotArray(relances);
+        if (!topic.isEmpty() && botRandom(3) == 0) {
+            reply += " Au fait, on parlait de " + topic
+                    + " tout à l'heure, tu voulais continuer ?";
+        } else if (!likes.isEmpty() && botRandom(4) == 0) {
+            reply += " Au fait, tu m'avais dit que tu aimais "
+                    + likes + ", ça tient toujours ?";
+        }
+        botSay(reply);
+    }
+
+    // Point d'entrée tardif : sujets, culture générale, charabia,
+    // fautes de frappe, questions génériques, puis repli vivant.
+    private boolean botBrainLate(String raw, String command) {
+        if (botGeneralKnowledge(command)) return true;
+        if (botTopics(command)) return true;
+        if (command.startsWith("pourquoi")) {
+            botSay(pickBot(
+                    "Pourquoi ? C'est la meilleure question. "
+                            + "Toi, tu en penses quoi, "
+                            + botUserName() + " ?",
+                    "Je n'ai pas la réponse exacte, mais on peut "
+                            + "réfléchir ensemble. Qu'est-ce qui te "
+                            + "fait poser la question ?",
+                    "Parce que... hmm, mon code ne couvre pas "
+                            + "encore ça. Je le note pour "
+                            + "m'améliorer."));
+            return true;
+        }
+        if (command.startsWith("comment")) {
+            botSay(pickBot(
+                    "Comment ? Bonne question. Précise-moi un "
+                            + "peu, et je ferai de mon mieux.",
+                    "Je peux t'aider pour WA Companion : résumé, "
+                            + "recherche, nettoyage, nouvelle "
+                            + "conversation... Pour le reste, "
+                            + "raconte-moi le contexte."));
+            return true;
+        }
+        if (command.startsWith("est ce que tu")
+                || command.startsWith("tu peux")
+                || command.startsWith("peux tu")) {
+            botSay(pickBot(
+                    "Je peux beaucoup de choses en local : "
+                            + "discuter, jouer, calculer, trier tes "
+                            + "conversations, retenir tes goûts. "
+                            + "Essaie-moi !",
+                    "Probablement, si ça reste dans WA Companion "
+                            + "ou dans la discussion. Demande "
+                            + "« que sais-tu faire ? » pour la "
+                            + "liste."));
+            return true;
+        }
+        if (botKeyboardMash(raw, command)) return true;
+        if (botTypoGuess(command)) return true;
+        botFallback(raw, command);
+        return true;
     }
 
     private void confirmBotGroupAction(final String action) {
@@ -2434,57 +3669,6 @@ public class MainActivity extends Activity {
         refreshIfChanged();
         rebuildBotView();
         toast(response);
-    }
-
-    private LinearLayout botCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackground(roundBox(BOT_SURFACE, 20));
-        return card;
-    }
-
-    private Button botButton(String text, boolean primary,
-                             View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setTextColor(primary ? Color.BLACK : TEXT_PRIMARY);
-        button.setTextSize(14);
-        button.setTypeface(null, primary
-                ? Typeface.BOLD : Typeface.NORMAL);
-        button.setAllCaps(false);
-        button.setBackground(roundBox(
-                primary ? BOT_ACCENT : BOT_BG, 12));
-        button.setOnClickListener(listener);
-        return button;
-    }
-
-    private void addBotSuggestion(LinearLayout parent, String title,
-                                  String detail, String buttonText,
-                                  View.OnClickListener listener) {
-        add(parent, makeText(title, 14, TEXT_PRIMARY, true), 4);
-        add(parent, makeText(detail, 13, TEXT_SECONDARY, false), 8);
-        parent.addView(botButton(buttonText, false, listener),
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-        add(parent, makeText("", 4, TEXT_SECONDARY, false), 10);
-    }
-
-    private String botMood(boolean permissionEnabled, int todoCount,
-                           int duplicateCount) {
-        if (!permissionEnabled) {
-            return "Je suis aveugle sans l'accès aux notifications.";
-        }
-        if (duplicateCount > 0) {
-            return "J'ai repéré du ménage à faire.";
-        }
-        if (todoCount >= 5) {
-            return "Beaucoup de réponses en attente, on s'y met ?";
-        }
-        if (todoCount > 0) {
-            return "Quelques réponses en attente, rien de méchant.";
-        }
-        return "Tout est à jour, je veille tranquillement.";
     }
 
     private String currentBotAdvice() {
@@ -2607,22 +3791,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             // Journal local facultatif.
         }
-    }
-
-    private ArrayList<String> loadBotJournal() {
-        ArrayList<String> entries = new ArrayList<String>();
-        try {
-            JSONArray journal = new JSONArray(
-                    getSharedPreferences(PREFS, MODE_PRIVATE)
-                            .getString(WA_BOT_JOURNAL, "[]"));
-            for (int i = 0; i < journal.length(); i++) {
-                String entry = journal.optString(i, "");
-                if (!entry.isEmpty()) entries.add(entry);
-            }
-        } catch (Exception e) {
-            // Journal illisible : on repart de zéro visuellement.
-        }
-        return entries;
     }
 
     private boolean hasNotificationAccess() {
@@ -3681,8 +4849,30 @@ public class MainActivity extends Activity {
         }
         openConversationKey = conversation.key;
         lastConversationSignature = conversationSignature(conversation);
+        // Envoi automatique du message en attente, seulement si
+        // Vioue l'a explicitement activé pour cette conversation.
+        if (findReplyTarget(conversation) != null
+                && stateBoolean(conversation, "pendingAutoSend", false)
+                && !stateString(conversation, "pendingMessage", "")
+                        .trim().isEmpty()) {
+            sendPendingMessage(conversation);
+            ArrayList<Conversation> refreshed =
+                    buildConversations(loadNotifications());
+            for (int i = 0; i < refreshed.size(); i++) {
+                if (refreshed.get(i).key.equals(conversation.key)) {
+                    showConversationDialog(refreshed.get(i),
+                            preservedText, focusReply,
+                            scrollToBottom, preservedScrollY);
+                    return;
+                }
+            }
+        }
         final NotificationItem replyTarget = findReplyTarget(conversation);
         final boolean canReplyNow = replyTarget != null;
+        final String pendingMessage = stateString(conversation,
+                "pendingMessage", "");
+        final boolean pendingAutoSend = stateBoolean(conversation,
+                "pendingAutoSend", false);
 
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -3783,6 +4973,82 @@ public class MainActivity extends Activity {
             bubbles.addView(bubble, bubbleLp);
         }
 
+        if (!pendingMessage.trim().isEmpty()) {
+            LinearLayout pendingBubble = new LinearLayout(this);
+            pendingBubble.setOrientation(LinearLayout.VERTICAL);
+            pendingBubble.setPadding(dp(12), dp(8), dp(12), dp(7));
+            pendingBubble.setBackground(roundBox(
+                    Color.rgb(58, 48, 22), 14));
+            pendingBubble.addView(makeText(
+                    discreetMode ? "Message masqué" : pendingMessage,
+                    15, TEXT_PRIMARY, false));
+            TextView pendingMeta = makeText(
+                    "⏳ En attente • partira dès que "
+                            + displayName(conversation)
+                            + " répondra"
+                            + (pendingAutoSend
+                                    ? " (envoi automatique activé)"
+                                    : ""),
+                    10, Color.rgb(255, 204, 128), true);
+            pendingMeta.setGravity(Gravity.END);
+            pendingBubble.addView(pendingMeta);
+            LinearLayout.LayoutParams pendingLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            pendingLp.gravity = Gravity.END;
+            pendingLp.leftMargin = dp(48);
+            pendingLp.bottomMargin = dp(4);
+            bubbles.addView(pendingBubble, pendingLp);
+
+            LinearLayout pendingActions = new LinearLayout(this);
+            pendingActions.setOrientation(LinearLayout.HORIZONTAL);
+            pendingActions.setGravity(Gravity.END);
+            TextView editPending = makeText("Modifier", 13,
+                    accentColor, true);
+            editPending.setPadding(dp(12), dp(8), dp(12), dp(8));
+            editPending.setMinHeight(dp(48));
+            editPending.setGravity(Gravity.CENTER);
+            editPending.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    updateState(conversation, "draft", pendingMessage);
+                    updateState(conversation, "pendingMessage", "");
+                    updateState(conversation, "pendingTime", 0L);
+                    showConversationDialog(conversation,
+                            pendingMessage, true, true, 0);
+                }
+            });
+            pendingActions.addView(editPending);
+            TextView deletePending = makeText("Supprimer", 13,
+                    DANGER_RED, true);
+            deletePending.setPadding(dp(12), dp(8), dp(12), dp(8));
+            deletePending.setMinHeight(dp(48));
+            deletePending.setGravity(Gravity.CENTER);
+            deletePending.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    updateState(conversation, "pendingMessage", "");
+                    updateState(conversation, "pendingTime", 0L);
+                    toast("Message en attente supprimé.");
+                    ArrayList<Conversation> updated =
+                            buildConversations(loadNotifications());
+                    for (int i = 0; i < updated.size(); i++) {
+                        if (updated.get(i).key.equals(conversation.key)) {
+                            showConversationDialog(updated.get(i),
+                                    null, false, true, 0);
+                            break;
+                        }
+                    }
+                }
+            });
+            pendingActions.addView(deletePending);
+            bubbles.addView(pendingActions,
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
         final ScrollView bubbleScroll = new ScrollView(this);
         conversationBubbleScroll = bubbleScroll;
         bubbleScroll.addView(bubbles);
@@ -3801,7 +5067,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (canReplyNow) {
+        {
             HorizontalScrollView templatesScroll = new HorizontalScrollView(this);
             templatesScroll.setHorizontalScrollBarEnabled(false);
             LinearLayout templates = new LinearLayout(this);
@@ -3810,7 +5076,9 @@ public class MainActivity extends Activity {
 
             final EditText replyField = new EditText(this);
             conversationReplyField = replyField;
-            replyField.setHint("Écris ta réponse...");
+            replyField.setHint(canReplyNow
+                    ? "Écris ta réponse..."
+                    : "Écris un message en attente...");
             replyField.setEnabled(true);
             replyField.setFocusable(true);
             replyField.setFocusableInTouchMode(true);
@@ -3883,7 +5151,9 @@ public class MainActivity extends Activity {
             sendCircle.setTextSize(18);
             sendCircle.setTypeface(null, Typeface.BOLD);
             sendCircle.setGravity(Gravity.CENTER);
-            sendCircle.setContentDescription("Envoyer la réponse");
+            sendCircle.setContentDescription(canReplyNow
+                    ? "Envoyer la réponse"
+                    : "Garder en message en attente");
             GradientDrawable sendBg = new GradientDrawable();
             sendBg.setShape(GradientDrawable.OVAL);
             sendBg.setColor(accentColor);
@@ -3898,11 +5168,39 @@ public class MainActivity extends Activity {
                                 Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    boolean sent = WhatsAppNotificationListener.sendReply(
-                            MainActivity.this, replyTarget.key, text);
+                    if (!canReplyNow) {
+                        // Pas de canal actif : on garde le message
+                        // en attente, visible en bulle, il partira
+                        // dès que la personne répondra.
+                        updateState(conversation, "pendingMessage",
+                                text);
+                        updateState(conversation, "pendingTime",
+                                System.currentTimeMillis());
+                        updateState(conversation, "draft", "");
+                        toast("Message gardé en attente. Il partira "
+                                + "dès que "
+                                + displayName(conversation)
+                                + " répondra.");
+                        ArrayList<Conversation> updatedPending =
+                                buildConversations(loadNotifications());
+                        for (int i = 0; i < updatedPending.size(); i++) {
+                            if (updatedPending.get(i).key
+                                    .equals(conversation.key)) {
+                                showConversationDialog(
+                                        updatedPending.get(i),
+                                        "", true, true, 0);
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    boolean sent = sendConversationReply(
+                            conversation, replyTarget, text);
                     Toast.makeText(MainActivity.this,
                             sent ? "Réponse transmise à WhatsApp."
-                                    : "Notification expirée, ouvre WhatsApp.",
+                                    : "Canal fermé : continue dans "
+                                            + "WhatsApp ou garde un "
+                                            + "message en attente.",
                             Toast.LENGTH_SHORT).show();
                     if (sent) {
                         v.performHapticFeedback(
@@ -3929,26 +5227,110 @@ public class MainActivity extends Activity {
             replyRow.addView(sendCircle, new LinearLayout.LayoutParams(
                     dp(48), dp(48)));
             add(container, replyRow, 12);
-        } else {
-            conversationReplyField = null;
-            TextView expiredNote = makeText(
-                    "Notification fermée — passe sur WhatsApp pour répondre.",
+        }
+
+        if (canReplyNow && !pendingMessage.trim().isEmpty()) {
+            LinearLayout pendingBanner = new LinearLayout(this);
+            pendingBanner.setOrientation(LinearLayout.HORIZONTAL);
+            pendingBanner.setGravity(Gravity.CENTER_VERTICAL);
+            pendingBanner.setPadding(dp(12), dp(8), dp(8), dp(8));
+            pendingBanner.setBackground(roundBox(
+                    Color.rgb(58, 48, 22), 14));
+            TextView bannerText = makeText(
+                    "⏳ Ton message en attente peut partir "
+                            + "maintenant.",
+                    13, Color.rgb(255, 204, 128), true);
+            pendingBanner.addView(bannerText,
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView sendPendingBtn = makeText("Envoyer", 14,
+                    Color.BLACK, true);
+            sendPendingBtn.setGravity(Gravity.CENTER);
+            sendPendingBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+            sendPendingBtn.setMinHeight(dp(48));
+            sendPendingBtn.setBackground(roundBox(accentColor, 12));
+            sendPendingBtn.setOnClickListener(
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            if (sendPendingMessage(conversation)) {
+                                ArrayList<Conversation> updated =
+                                        buildConversations(
+                                                loadNotifications());
+                                for (int i = 0;
+                                        i < updated.size(); i++) {
+                                    if (updated.get(i).key.equals(
+                                            conversation.key)) {
+                                        showConversationDialog(
+                                                updated.get(i), "",
+                                                true, true, 0);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                toast("Canal fermé, message "
+                                        + "toujours en attente.");
+                            }
+                        }
+                    });
+            pendingBanner.addView(sendPendingBtn);
+            add(container, pendingBanner, 12);
+        }
+
+        if (!canReplyNow) {
+            TextView secoursNote = makeText(
+                    "Pas de canal de réponse direct pour le moment : "
+                            + "Android ne le donne qu'avec une "
+                            + "notification active. Continue dans "
+                            + "WhatsApp, ou écris un message en "
+                            + "attente ci-dessus : il partira dès que "
+                            + displayName(conversation)
+                            + " répondra.",
                     12, TEXT_SECONDARY, false);
-            expiredNote.setGravity(Gravity.CENTER);
-            add(container, expiredNote, 12);
+            secoursNote.setGravity(Gravity.CENTER);
+            add(container, secoursNote, 8);
+
+            TextView autoToggle = makeText(
+                    (pendingAutoSend ? "☑" : "☐")
+                            + " Envoyer automatiquement dès que "
+                            + "possible",
+                    13, pendingAutoSend ? accentColor : TEXT_SECONDARY,
+                    true);
+            autoToggle.setGravity(Gravity.CENTER);
+            autoToggle.setPadding(dp(12), dp(10), dp(12), dp(10));
+            autoToggle.setMinHeight(dp(48));
+            autoToggle.setBackground(roundBox(SURFACE_DARK, 12));
+            autoToggle.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    boolean next = !pendingAutoSend;
+                    updateState(conversation, "pendingAutoSend", next);
+                    toast(next
+                            ? "Envoi automatique activé pour cette "
+                                    + "conversation."
+                            : "Envoi automatique désactivé : je te "
+                                    + "demanderai avant d'envoyer.");
+                    showConversationDialog(conversation, null,
+                            false, true, 0);
+                }
+            });
+            add(container, autoToggle, 12);
         }
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView openBtn = makeText("Ouvrir WhatsApp", 14, Color.BLACK, true);
+        TextView openBtn = makeText(
+                canReplyNow ? "Ouvrir WhatsApp"
+                        : "Continuer dans WhatsApp",
+                14, Color.BLACK, true);
         openBtn.setGravity(Gravity.CENTER);
         openBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
         openBtn.setBackground(roundBox(accentColor, 12));
         openBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                openWhatsApp(conversation.packageName);
+                openConversationInWhatsApp(conversation);
             }
         });
         LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(
@@ -4261,7 +5643,125 @@ public class MainActivity extends Activity {
                 return item;
             }
         }
+        // Canal par conversation : après un premier envoi, la clé
+        // de notification change souvent, mais le PendingIntent de
+        // réponse reste réutilisable, comme depuis la notification.
+        if (WhatsAppNotificationListener
+                .canReplyConversation(conversation.key)) {
+            for (int i = 0; i < conversation.items.size(); i++) {
+                NotificationItem item = conversation.items.get(i);
+                if (!isOwn(item)) {
+                    return item;
+                }
+            }
+            return conversation.latest;
+        }
         return null;
+    }
+
+    // Envoie par le canal de la conversation d'abord (réponses
+    // multiples), sinon par la clé de la notification.
+    private boolean sendConversationReply(Conversation conversation,
+                                          NotificationItem target,
+                                          String text) {
+        if (WhatsAppNotificationListener.sendReplyConversation(
+                this, conversation.key, text)) {
+            return true;
+        }
+        return target != null && WhatsAppNotificationListener
+                .sendReply(this, target.key, text);
+    }
+
+    private void openConversationInWhatsApp(Conversation conversation) {
+        if (!WhatsAppNotificationListener.openConversation(
+                this, conversation.key)) {
+            openWhatsApp(conversation.packageName);
+        }
+    }
+
+    // Message en attente : écrit sans canal actif, gardé
+    // localement par conversation, envoyé dès qu'une nouvelle
+    // notification de la même conversation rouvre le canal.
+    private boolean sendPendingMessage(Conversation conversation) {
+        String pending = stateString(conversation,
+                "pendingMessage", "");
+        if (pending.trim().isEmpty()) {
+            return false;
+        }
+        NotificationItem target = findReplyTarget(conversation);
+        if (target == null) {
+            return false;
+        }
+        if (!sendConversationReply(conversation, target, pending)) {
+            return false;
+        }
+        updateState(conversation, "pendingMessage", "");
+        updateState(conversation, "pendingTime", 0L);
+        addLocalReply(target, pending);
+        toast("Message en attente envoyé à "
+                + displayName(conversation) + ".");
+        return true;
+    }
+
+    private void checkPendingMessages() {
+        if (checkingPending || newConversationOpen) {
+            return;
+        }
+        checkingPending = true;
+        try {
+            ArrayList<Conversation> conversations =
+                    buildConversations(loadNotifications());
+            for (int i = 0; i < conversations.size(); i++) {
+                final Conversation conversation = conversations.get(i);
+                String pending = stateString(conversation,
+                        "pendingMessage", "");
+                if (pending.trim().isEmpty()
+                        || findReplyTarget(conversation) == null) {
+                    continue;
+                }
+                if (stateBoolean(conversation, "pendingAutoSend",
+                        false)) {
+                    if (sendPendingMessage(conversation)) {
+                        lastRenderedSnapshot = "";
+                    }
+                    continue;
+                }
+                String promptKey = conversation.key + "|"
+                        + stateLong(conversation, "pendingTime", 0L);
+                if (pendingPrompted.contains(promptKey)
+                        || conversation.key.equals(openConversationKey)) {
+                    continue;
+                }
+                pendingPrompted.add(promptKey);
+                new AlertDialog.Builder(this)
+                        .setTitle("Message en attente prêt")
+                        .setMessage(displayName(conversation)
+                                + " vient de répondre. Envoyer ton "
+                                + "message en attente ?\n\n« "
+                                + pending + " »")
+                        .setNegativeButton("Plus tard", null)
+                        .setPositiveButton("Envoyer",
+                                new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(
+                                            DialogInterface dialog,
+                                            int which) {
+                                        if (sendPendingMessage(
+                                                conversation)) {
+                                            lastRenderedSnapshot = "";
+                                            refreshIfChanged();
+                                        } else {
+                                            toast("Canal fermé, "
+                                                    + "message toujours "
+                                                    + "en attente.");
+                                        }
+                                    }
+                                })
+                        .show();
+            }
+        } finally {
+            checkingPending = false;
+        }
     }
 
     private void markConversationRead(Conversation conversation) {
