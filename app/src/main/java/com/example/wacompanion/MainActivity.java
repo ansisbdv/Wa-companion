@@ -1253,6 +1253,7 @@ public class MainActivity extends Activity {
             return;
         }
         appendBotChat("user", raw);
+        learnFromUser(raw);
         gainBotXp(1);
         int[] counts = botCounts();
         String pending = botPending();
@@ -1289,6 +1290,9 @@ public class MainActivity extends Activity {
             }
         }
         setBotPending("");
+
+        // Mini modèle qui apprend : génération, état, oubli.
+        if (botMarkovCommands(command)) return;
 
         // Salutations et petite conversation.
         if (hasAny(command, "bonjour", "bonsoir", "salut", "coucou",
@@ -1403,7 +1407,9 @@ public class MainActivity extends Activity {
                     + "• nettoie les doublons, tout marquer lu, "
                     + "archive les anciennes\n"
                     + "• sauvegarde, mise à jour, mode discret\n"
-                    + "• conseil, idée, blague, jeu, calcul");
+                    + "• conseil, idée, blague, jeu, calcul\n"
+                    + "• parle comme moi (j'apprends de tes "
+                    + "phrases, en local)");
             return;
         }
 
@@ -3058,6 +3064,412 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    // ----------------------------------------------------------
+    // Mini modèle de langage local (v2.0) : chaîne de Markov
+    // d'ordre 2. Il apprend uniquement des phrases écrites à
+    // WA-Bot dans ce chat, jamais des conversations WhatsApp.
+    // Stockage borné, 100 % sur le téléphone, aucune API.
+    // ----------------------------------------------------------
+    private static final String WA_BOT_MARKOV = "wa_bot_markov";
+    private static final String WA_BOT_MARKOV_SENTENCES =
+            "wa_bot_markov_sentences";
+    private static final int MARKOV_MAX_TRANSITIONS = 4000;
+
+    private JSONObject markovModel() {
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        String data = prefs.getString(WA_BOT_MARKOV, "");
+        if (data != null && !data.isEmpty()) {
+            try {
+                return new JSONObject(data);
+            } catch (JSONException e) {
+                // Modèle illisible : on repart de l'amorce.
+            }
+        }
+        JSONObject model = new JSONObject();
+        seedMarkov(model);
+        saveMarkov(model);
+        return model;
+    }
+
+    private void saveMarkov(JSONObject model) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(WA_BOT_MARKOV, model.toString()).apply();
+    }
+
+    private String[] markovTokens(String sentence) {
+        String text = sentence == null ? ""
+                : sentence.toLowerCase(Locale.FRENCH);
+        text = text.replaceAll("[^a-zàâäéèêëîïôöùûüç0-9' ]", " ");
+        text = text.replaceAll(" +", " ").trim();
+        if (text.isEmpty()) return new String[0];
+        return text.split(" ");
+    }
+
+    private void trainMarkov(JSONObject model, String sentence,
+                             int weight) {
+        String[] words = markovTokens(sentence);
+        if (words.length < 2) return;
+        String[] seq = new String[words.length + 3];
+        seq[0] = "^";
+        seq[1] = "^";
+        System.arraycopy(words, 0, seq, 2, words.length);
+        seq[seq.length - 1] = "$";
+        try {
+            for (int i = 0; i + 2 < seq.length; i++) {
+                String pair = seq[i] + " " + seq[i + 1];
+                JSONObject nexts = model.optJSONObject(pair);
+                if (nexts == null) {
+                    nexts = new JSONObject();
+                    model.put(pair, nexts);
+                }
+                nexts.put(seq[i + 2],
+                        nexts.optInt(seq[i + 2], 0) + weight);
+            }
+        } catch (JSONException e) {
+            // Apprentissage facultatif, jamais bloquant.
+        }
+    }
+
+    private int markovTransitions(JSONObject model) {
+        int total = 0;
+        java.util.Iterator<String> pairs = model.keys();
+        while (pairs.hasNext()) {
+            JSONObject nexts = model.optJSONObject(pairs.next());
+            if (nexts != null) total += nexts.length();
+        }
+        return total;
+    }
+
+    private void pruneMarkov(JSONObject model) {
+        // Élagage des transitions les plus rares (compteur 1),
+        // jusqu'à repasser sous le plafond.
+        try {
+            int guard = 0;
+            while (markovTransitions(model) > MARKOV_MAX_TRANSITIONS
+                    && guard < 20) {
+                guard++;
+                ArrayList<String> pairs = new ArrayList<String>();
+                java.util.Iterator<String> keys = model.keys();
+                while (keys.hasNext()) pairs.add(keys.next());
+                for (int i = 0; i < pairs.size(); i++) {
+                    JSONObject nexts =
+                            model.optJSONObject(pairs.get(i));
+                    if (nexts == null) continue;
+                    ArrayList<String> words =
+                            new ArrayList<String>();
+                    java.util.Iterator<String> nk = nexts.keys();
+                    while (nk.hasNext()) words.add(nk.next());
+                    for (int j = 0; j < words.size(); j++) {
+                        if (nexts.optInt(words.get(j), 0) <= guard) {
+                            nexts.remove(words.get(j));
+                        }
+                    }
+                    if (nexts.length() == 0) {
+                        model.remove(pairs.get(i));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // Élagage facultatif.
+        }
+    }
+
+    // Apprend d'une phrase écrite à WA-Bot. Poids 3 : ses
+    // phrases prennent vite le dessus sur l'amorce.
+    private void learnFromUser(String raw) {
+        String[] words = markovTokens(raw);
+        if (words.length < 3 || words.length > 40) return;
+        int letters = 0;
+        int vowels = 0;
+        for (int i = 0; i < words.length; i++) {
+            for (int j = 0; j < words[i].length(); j++) {
+                char c = words[i].charAt(j);
+                if (c >= 'a' && c <= 'z') {
+                    letters++;
+                    if ("aeiouy".indexOf(c) >= 0) vowels++;
+                }
+            }
+        }
+        // Pas d'apprentissage sur le charabia de clavier.
+        if (letters < 8 || vowels * 100 / Math.max(1, letters) < 18) {
+            return;
+        }
+        JSONObject model = markovModel();
+        trainMarkov(model, raw, 3);
+        pruneMarkov(model);
+        saveMarkov(model);
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        prefs.edit().putInt(WA_BOT_MARKOV_SENTENCES,
+                prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0) + 1).apply();
+    }
+
+    private String markovPickNext(JSONObject nexts,
+                                  java.util.Random random) {
+        if (nexts == null || nexts.length() == 0) return null;
+        int total = 0;
+        java.util.Iterator<String> keys = nexts.keys();
+        while (keys.hasNext()) {
+            total += Math.max(1, nexts.optInt(keys.next(), 1));
+        }
+        int roll = random.nextInt(Math.max(1, total));
+        keys = nexts.keys();
+        while (keys.hasNext()) {
+            String word = keys.next();
+            roll -= Math.max(1, nexts.optInt(word, 1));
+            if (roll < 0) return word;
+        }
+        return null;
+    }
+
+    // Génère une phrase nouvelle, courte, sans boucle.
+    private String generateMarkovSentence() {
+        JSONObject model = markovModel();
+        java.util.Random random = new java.util.Random(
+                System.nanoTime());
+        ArrayList<String> out = new ArrayList<String>();
+        HashSet<String> seenPairs = new HashSet<String>();
+        String w1 = "^";
+        String w2 = "^";
+        for (int step = 0; step < 14; step++) {
+            String pair = w1 + " " + w2;
+            if (!seenPairs.add(pair) && out.size() >= 4) break;
+            String next = markovPickNext(
+                    model.optJSONObject(pair), random);
+            if (next == null || "$".equals(next)) break;
+            if (out.size() >= 2
+                    && next.equals(out.get(out.size() - 1))
+                    && next.equals(out.get(out.size() - 2))) {
+                break;
+            }
+            out.add(next);
+            w1 = w2;
+            w2 = next;
+        }
+        if (out.size() < 3) {
+            return "Je suis encore un bébé modèle, parle-moi "
+                    + "plus et je grandirai.";
+        }
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < out.size(); i++) {
+            if (i > 0) text.append(" ");
+            text.append(out.get(i));
+        }
+        String sentence = capitalizeFirst(text.toString());
+        return sentence + (random.nextInt(6) == 0 ? " !" : ".");
+    }
+
+    private String capitalizeFirst(String text) {
+        if (text == null || text.isEmpty()) return text;
+        return text.substring(0, 1).toUpperCase(Locale.FRENCH)
+                + text.substring(1);
+    }
+
+    private int markovVocabulary(JSONObject model) {
+        HashSet<String> vocab = new HashSet<String>();
+        java.util.Iterator<String> pairs = model.keys();
+        while (pairs.hasNext()) {
+            String pair = pairs.next();
+            String[] parts = pair.split(" ");
+            for (int i = 0; i < parts.length; i++) {
+                if (!"^".equals(parts[i])) vocab.add(parts[i]);
+            }
+            JSONObject nexts = model.optJSONObject(pair);
+            if (nexts == null) continue;
+            java.util.Iterator<String> nk = nexts.keys();
+            while (nk.hasNext()) {
+                String word = nk.next();
+                if (!"$".equals(word)) vocab.add(word);
+            }
+        }
+        return vocab.size();
+    }
+
+    private String markovLevel(int sentences) {
+        if (sentences < 10) return "bébé 👶";
+        if (sentences < 50) return "enfant 🧒";
+        if (sentences < 150) return "ado 😎";
+        if (sentences < 400) return "jeune adulte 🎓";
+        return "adulte 🧠";
+    }
+
+    private boolean botMarkovCommands(String command) {
+        if (hasAny(command, "parle comme moi",
+                "invente une phrase", "invente quelque chose",
+                "genere une phrase", "dis une phrase",
+                "parle tout seul")) {
+            botSay(generateMarkovSentence());
+            return true;
+        }
+        if (hasAny(command, "tu en es ou", "tu as appris quoi",
+                "ton apprentissage", "combien de mots",
+                "tu connais combien", "ton modele",
+                "tu apprends comment", "comment tu apprends")) {
+            JSONObject model = markovModel();
+            int sentences = getSharedPreferences(PREFS,
+                    MODE_PRIVATE).getInt(WA_BOT_MARKOV_SENTENCES, 0);
+            botSay("Niveau " + markovLevel(sentences) + " : "
+                    + sentences + " phrase(s) apprises de toi, "
+                    + markovVocabulary(model) + " mots connus. "
+                    + "Tout reste sur ton téléphone.");
+            return true;
+        }
+        if (hasAny(command, "oublie ce que tu as appris",
+                "oublie tout ce que tu as appris",
+                "efface ton apprentissage",
+                "reinitialise ton modele",
+                "oublie ton apprentissage")) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Tout oublier ?")
+                    .setMessage("J'efface ce que j'ai appris de "
+                            + "tes phrases et je repars de zéro. "
+                            + "Tes conversations ne sont pas "
+                            + "touchées.")
+                    .setNegativeButton("Annuler", null)
+                    .setPositiveButton("Oublier",
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(
+                                        DialogInterface d, int w) {
+                                    SharedPreferences prefs =
+                                            getSharedPreferences(
+                                                    PREFS,
+                                                    MODE_PRIVATE);
+                                    prefs.edit()
+                                            .remove(WA_BOT_MARKOV)
+                                            .putInt(
+                                                    WA_BOT_MARKOV_SENTENCES,
+                                                    0)
+                                            .apply();
+                                    markovModel();
+                                    botSay("Oublié. Je repars bébé 👶");
+                                }
+                            })
+                    .show();
+            return true;
+        }
+        return false;
+    }
+
+    // Amorce : petit corpus français pour parler dès le
+    // premier jour. Les phrases de Vioue (poids 3) prennent
+    // ensuite le dessus.
+    private void seedMarkov(JSONObject model) {
+        String[] sentences = new String[]{
+                "salut ça va bien et toi",
+                "je vais bien merci et toi",
+                "aujourd'hui il fait beau dehors",
+                "je regarde un film ce soir",
+                "tu veux jouer avec moi",
+                "je suis content de te parler",
+                "on se parle demain matin",
+                "je ne sais pas encore",
+                "c'est une bonne idée ça",
+                "tu as raison je crois",
+                "je préfère rester à la maison",
+                "on va manger une pizza",
+                "j'aime bien la musique douce",
+                "tu écoutes quoi en ce moment",
+                "je joue à un jeu vidéo",
+                "c'est trop bien ce truc",
+                "je suis un peu fatigué ce soir",
+                "demain je me lève tôt",
+                "tu peux me raconter une blague",
+                "je ris toujours à tes blagues",
+                "on a bien rigolé hier",
+                "je te réponds tout de suite",
+                "attends je regarde mon téléphone",
+                "j'ai reçu plein de messages",
+                "tu as vu le dernier épisode",
+                "je finis mon travail et je rentre",
+                "on part en vacances bientôt",
+                "j'adore les chats et les chiens",
+                "le soleil brille sur la ville",
+                "je bois un verre d'eau",
+                "tu veux un café ou un thé",
+                "je code une nouvelle fonction",
+                "ça marche enfin c'est génial",
+                "il y a un petit bug ici",
+                "je corrige ça tout de suite",
+                "on teste la nouvelle version",
+                "tu es mon meilleur ami",
+                "je te fais confiance tu sais",
+                "merci pour ton aide précieuse",
+                "de rien avec grand plaisir",
+                "je pense à toi souvent",
+                "tu me manques un peu",
+                "on se voit ce week end",
+                "je prépare un bon repas",
+                "c'est délicieux merci beaucoup",
+                "je vais courir dans le parc",
+                "le sport ça fait du bien",
+                "je lis un livre passionnant",
+                "tu connais cette chanson là",
+                "je chante sous la douche",
+                "on danse comme des fous",
+                "je rêve de voyager loin",
+                "la mer est calme aujourd'hui",
+                "je regarde les étoiles ce soir",
+                "tu as un beau sourire",
+                "je suis fier de toi",
+                "on avance petit à petit",
+                "chaque jour je progresse un peu",
+                "je retiens tout ce que tu dis",
+                "parle moi de ta journée",
+                "raconte moi un souvenir drôle",
+                "je t'écoute je suis là",
+                "prends ton temps tranquille",
+                "respire un coup ça va aller",
+                "je suis là si tu veux",
+                "on trouve une solution ensemble",
+                "c'est pas grave on recommence",
+                "tu apprends vite c'est impressionnant",
+                "je grandis à chaque phrase",
+                "tes mots me rendent plus fort",
+                "je parle comme un petit robot",
+                "bientôt je parlerai comme toi",
+                "continue de me parler souvent",
+                "j'aime nos discussions du soir",
+                "tu es gentil avec moi",
+                "je garde tes secrets précieusement",
+                "tout reste sur ton téléphone",
+                "personne ne lit nos phrases",
+                "c'est notre petit coin à nous",
+                "allez on y va ensemble",
+                "bonne nuit dors bien fort",
+                "à demain mon ami robot",
+                "je veille pendant que tu dors",
+                "le matin je suis en forme",
+                "un nouveau jour commence bien"};
+        for (int i = 0; i < sentences.length; i++) {
+            trainMarkov(model, sentences[i], 1);
+        }
+        String[] starts = new String[]{
+                "je vais", "tu vas", "on va", "je veux",
+                "je regarde", "tu regardes", "on regarde",
+                "je joue", "tu joues", "je mange", "on mange",
+                "je pars", "tu pars", "je reste", "on reste",
+                "je préfère", "j'aime", "tu aimes"};
+        String[] middles = new String[]{
+                "à la maison", "avec mes amis", "tranquillement",
+                "ce soir", "demain matin", "sans me presser",
+                "avec le sourire", "dans le calme",
+                "près de la fenêtre", "sous le soleil"};
+        String[] ends = new String[]{
+                "et ça me fait du bien", "comme toujours",
+                "sans penser à rien", "et je suis content",
+                "pour me reposer un peu", "avec toi si tu veux"};
+        for (int i = 0; i < starts.length; i++) {
+            for (int j = 0; j < middles.length; j++) {
+                trainMarkov(model,
+                        starts[i] + " " + middles[j], 1);
+                trainMarkov(model, starts[i] + " " + middles[j]
+                        + " " + ends[(i + j) % ends.length], 1);
+            }
+        }
+    }
+
     // Relances et repli : jamais un « je n'ai pas compris » sec.
     private void botFallback(String raw, String command) {
         logBotUnknown(raw);
@@ -3074,7 +3486,9 @@ public class MainActivity extends Activity {
                 "Je sèche là-dessus. On parle de quoi ?",
                 "Pas la réponse, désolé. Un jeu, un calcul ?",
                 "Je note pour la prochaine version."};
-        String reply = pickBotArray(relances);
+        String reply = botRandom(2) == 0
+                ? generateMarkovSentence()
+                : pickBotArray(relances);
         if (!topic.isEmpty() && botRandom(3) == 0) {
             reply = "On parlait de " + topic + ", on continue ?";
         } else if (!likes.isEmpty() && botRandom(4) == 0) {
