@@ -38,8 +38,11 @@ jobs:
         with:
           name: WA-Companion
           path: WA-Companion.apk
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish release automatically
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" WA-Companion.apk --title "WA Companion $GITHUB_REF_NAME" --generate-notes || gh release upload "$GITHUB_REF_NAME" WA-Companion.apk --clobber
+        run: |
+          VERSION=$(grep -o "versionName '[^']*'" app/build.gradle | head -1 | sed "s/versionName '//;s/'//")
+          TAG="v$VERSION"
+          echo "Publishing $TAG"
+          gh release create "$TAG" WA-Companion.apk --title "WA Companion $TAG" --target "$GITHUB_SHA" --generate-notes || gh release upload "$TAG" WA-Companion.apk --clobber
