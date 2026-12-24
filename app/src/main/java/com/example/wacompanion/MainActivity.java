@@ -3639,7 +3639,7 @@ public class MainActivity extends Activity {
         String text = option == null ? "" : option.trim();
         text = text.replaceAll("[?.!]+$", "").trim();
         text = text.replaceFirst(
-                "(?i)^(entre|de|du|des|le|la|les|un|une)\s+", "");
+                "(?i)^(entre|de|du|des|le|la|les|un|une)\\s+", "");
         return text.trim();
     }
 
@@ -3762,8 +3762,8 @@ public class MainActivity extends Activity {
                                 + "tu préfère|tu prefere|"
                                 + "je prends quoi|on prend quoi|"
                                 + "choisir entre|je fais quoi|"
-                                + "vaut mieux|entre)\s*[:,-]?\s*"
-                                + "(.+?)\s+ou\s+(.+)$")
+                                + "vaut mieux|entre)\\s*[:,-]?\\s*"
+                                + "(.+?)\\s+ou\\s+(.+)$")
                         .matcher(text);
         String first = null;
         String second = null;
