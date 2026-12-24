@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.8/WA-Companion.apk",
-  "notes": "Grosse mise à jour : bouton + Nouvelle conversation pour écrire à quelqu'un sans attendre une notification, réponses multiples directes dans une conversation comme depuis les notifications, message en attente et bouton Continuer dans WhatsApp en secours. WA-Bot devient un simple chat, sans tableau de bord ni suggestions, avec un cerveau de motifs façon ELIZA/AIML : des centaines de sujets, blagues, jeux, calculs, mémoire de tes goûts, et il répond même au charabia de clavier. Tout reste local sur ton téléphone.",
-  "versionCode": 9,
-  "versionName": "1.8"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.0/WA-Companion.apk",
+  "notes": "WA-Bot parle moins, dit plus : réponses courtes et directes, fini le remplissage. Et il apprend : un mini modèle de langage local retient les phrases que tu lui écris dans le chat (jamais tes conversations WhatsApp, tout reste sur ton téléphone). Dis-lui « parle comme moi », « tu en es où ? » ou « oublie ce que tu as appris ».",
+  "versionCode": 11,
+  "versionName": "2.0"
 }
