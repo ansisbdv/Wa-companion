@@ -100,6 +100,9 @@ public class MainActivity extends Activity {
     // Plafond de mémoire locale (2.2 : relevé de 500 à 2000
     // pour accueillir les discussions importées).
     private static final int MAX_HISTORY_ITEMS = 2000;
+    // 2.3 fluidité : une très longue conversation importée ne
+    // crée plus des milliers de vues d'un coup.
+    private static final int CONVERSATION_PAGE_SIZE = 120;
     // Nom de Vioue dans les exports WhatsApp, mémorisé après
     // un premier choix dans un groupe.
     private static final String WA_EXPORT_SELF_NAME =
@@ -152,7 +155,10 @@ public class MainActivity extends Activity {
     private int savedListScrollY = 0;
     private ScrollView chatsScrollView;
     private String openConversationKey = null;
-    private String lastConversationSignature = "";
+    private long lastConversationSignature = 0L;
+    private String visibleConversationKey = null;
+    private int visibleConversationLimit = CONVERSATION_PAGE_SIZE;
+    private int visibleConversationItemCount = 0;
     private EditText conversationReplyField;
     private ScrollView botScrollView;
     private EditText botCommandInputView;
@@ -179,6 +185,34 @@ public class MainActivity extends Activity {
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private String lastRenderedSnapshot = "";
+    // Caches mémoire 2.3 : l'historique (jusqu'à 2000 éléments)
+    // et l'état des conversations ne sont parsés que lorsque
+    // leur texte stocké change réellement.
+    private String cachedHistoryRaw = null;
+    private ArrayList<NotificationItem> cachedHistoryItems = null;
+    private String cachedStateRaw = null;
+    private JSONObject cachedConversationState = null;
+    private String cachedStateFingerprintRaw = null;
+    private long cachedStateFingerprint = 0L;
+    private String lastAutoBackupFingerprint = "";
+    private boolean autoBackupRunning = false;
+    private boolean autoBackupQueued = false;
+    private boolean chatImportRunning = false;
+    private final Runnable searchRefreshTask = new Runnable() {
+        @Override
+        public void run() {
+            lastRenderedSnapshot = "";
+            refreshIfChanged();
+        }
+    };
+    private Conversation pendingDraftConversation = null;
+    private String pendingDraftText = null;
+    private final Runnable draftSaveTask = new Runnable() {
+        @Override
+        public void run() {
+            flushPendingDraft();
+        }
+    };
 
     private final Runnable autoRefreshTask = new Runnable() {
         @Override
@@ -318,108 +352,123 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        flushPendingDraft();
         super.onPause();
         refreshHandler.removeCallbacks(autoRefreshTask);
+        refreshHandler.removeCallbacks(searchRefreshTask);
     }
 
     @Override
     protected void onDestroy() {
+        flushPendingDraft();
         super.onDestroy();
         refreshHandler.removeCallbacks(autoRefreshTask);
+        refreshHandler.removeCallbacks(searchRefreshTask);
     }
 
     private void refreshIfChanged() {
-        ArrayList<NotificationItem> items = loadNotifications();
-
         String query = "";
         if (searchInput != null) {
             query = normalizeForSearch(searchInput.getText().toString());
         }
-
-        StringBuilder snapshotBuilder = new StringBuilder();
-        snapshotBuilder.append(query).append("|");
-        snapshotBuilder.append(currentFilter).append("|");
-        snapshotBuilder.append(accentColor).append("|");
-        snapshotBuilder.append(discreetMode).append("|");
-        snapshotBuilder.append(snapshotStateString()).append("|");
-
-        for (NotificationItem item : items) {
-            snapshotBuilder.append(item.key).append("|");
-            snapshotBuilder.append(item.contact).append("|");
-            snapshotBuilder.append(item.message.length())
-                    .append(":").append(item.message.hashCode())
-                    .append("|");
-            snapshotBuilder.append(item.time).append("|");
-            snapshotBuilder.append(
-                    WhatsAppNotificationListener.canReply(item.key)
-            ).append(";");
-        }
-
-        String snapshot = snapshotBuilder.toString();
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        String historyRaw = prefs.getString(HISTORY, "[]");
+        if (historyRaw == null) historyRaw = "[]";
+        // Empreinte légère : aucun parcours des 2000 messages,
+        // aucun JSON parsé tant que rien n'a changé.
+        String snapshot = query + "|" + currentFilter + "|"
+                + accentColor + "|" + discreetMode + "|"
+                + historyRaw.length() + ":" + historyRaw.hashCode()
+                + "|" + stateFingerprint() + "|"
+                + WhatsAppNotificationListener.dataRevision();
         if (snapshot.equals(lastRenderedSnapshot)) {
             return;
         }
-
         lastRenderedSnapshot = snapshot;
-        checkPendingMessages();
-        displayNotifications();
+        ArrayList<NotificationItem> items = loadNotifications();
+        ArrayList<Conversation> conversations =
+                buildConversations(items);
+        checkPendingMessages(conversations);
+        displayNotifications(items, conversations);
         if (currentTab == 1) {
             rebuildBotView();
         }
-        refreshOpenConversationIfNeeded(items);
+        refreshOpenConversationIfNeeded(conversations);
     }
 
-    // État local sans les brouillons : taper une réponse ne doit pas
-    // déclencher une reconstruction à chaque caractère.
-    private String snapshotStateString() {
+    // État local sans les brouillons, sous forme d'empreinte
+    // numérique mise en cache : taper une réponse ne déclenche
+    // ni reconstruction ni reparse à chaque caractère.
+    private long stateFingerprint() {
+        String raw = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(CONVERSATION_STATE, "{}");
+        if (raw == null) raw = "{}";
+        if (raw.equals(cachedStateFingerprintRaw)) {
+            return cachedStateFingerprint;
+        }
+        long hash = 1469598103934665603L;
         try {
             JSONObject all = loadConversationState();
             java.util.Iterator<String> keys = all.keys();
             while (keys.hasNext()) {
-                JSONObject state = all.optJSONObject(keys.next());
-                if (state != null) {
-                    state.remove("draft");
+                String key = keys.next();
+                JSONObject state = all.optJSONObject(key);
+                if (state == null) continue;
+                hash = mixHash(hash, key.hashCode());
+                java.util.Iterator<String> fields = state.keys();
+                while (fields.hasNext()) {
+                    String field = fields.next();
+                    if ("draft".equals(field)) continue;
+                    hash = mixHash(hash, field.hashCode());
+                    hash = mixHash(hash,
+                            String.valueOf(state.opt(field)).hashCode());
                 }
             }
-            return all.toString();
         } catch (Exception e) {
-            return "";
+            hash = raw.hashCode();
         }
+        cachedStateFingerprintRaw = raw;
+        cachedStateFingerprint = hash;
+        return hash;
     }
 
-    private String conversationSignature(Conversation conversation) {
-        StringBuilder builder = new StringBuilder();
-        builder.append(displayName(conversation)).append("|");
-        builder.append(conversation.pinned).append("|");
-        builder.append(conversation.archived).append("|");
-        builder.append(accentColor).append("|");
-        builder.append(discreetMode).append("|");
-        builder.append(stateString(conversation, "pendingMessage", ""))
-                .append("|");
-        builder.append(stateBoolean(conversation, "pendingAutoSend",
-                false)).append("|");
-        builder.append(WhatsAppNotificationListener
-                .canReplyConversation(conversation.key)).append("|");
+    private long mixHash(long hash, long value) {
+        hash ^= value;
+        hash *= 1099511628211L;
+        return hash;
+    }
+
+    private long conversationSignature(Conversation conversation) {
+        long hash = 1469598103934665603L;
+        hash = mixHash(hash, displayName(conversation).hashCode());
+        hash = mixHash(hash, conversation.pinned ? 1 : 0);
+        hash = mixHash(hash, conversation.archived ? 1 : 0);
+        hash = mixHash(hash, accentColor);
+        hash = mixHash(hash, discreetMode ? 1 : 0);
+        hash = mixHash(hash, stateString(conversation,
+                "pendingMessage", "").hashCode());
+        hash = mixHash(hash, stateBoolean(conversation,
+                "pendingAutoSend", false) ? 1 : 0);
+        hash = mixHash(hash, WhatsAppNotificationListener
+                .canReplyConversation(conversation.key) ? 1 : 0);
+        hash = mixHash(hash, conversation.items.size());
         for (int i = 0; i < conversation.items.size(); i++) {
             NotificationItem item = conversation.items.get(i);
-            builder.append(item.key).append("|");
-            builder.append(item.message).append("|");
-            builder.append(item.time).append("|");
-            builder.append(
-                    WhatsAppNotificationListener.canReply(item.key)
-            ).append(";");
+            hash = mixHash(hash, item.key.hashCode());
+            hash = mixHash(hash, item.message.hashCode());
+            hash = mixHash(hash, item.time);
         }
-        return builder.toString();
+        return hash;
     }
 
     // Nouveau message pendant que la conversation est ouverte :
     // on reconstruit les bulles sans perdre saisie ni focus.
     private void refreshOpenConversationIfNeeded(
-            ArrayList<NotificationItem> items) {
+            ArrayList<Conversation> conversations) {
         if (openConversationKey == null) {
             return;
         }
-        ArrayList<Conversation> conversations = buildConversations(items);
         Conversation updated = null;
         for (int i = 0; i < conversations.size(); i++) {
             if (conversations.get(i).key.equals(openConversationKey)) {
@@ -432,7 +481,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (conversationSignature(updated)
-                .equals(lastConversationSignature)) {
+                == lastConversationSignature) {
             return;
         }
         String preservedText = conversationReplyField == null
@@ -633,8 +682,10 @@ public class MainActivity extends Activity {
                 savedSearchQuery = s == null ? "" : s.toString();
                 clearSearchBtn.setVisibility(
                         s != null && s.length() > 0 ? View.VISIBLE : View.GONE);
-                lastRenderedSnapshot = "";
-                refreshIfChanged();
+                // Recherche débouncée : pas de reconstruction
+                // complète de la liste à chaque caractère.
+                refreshHandler.removeCallbacks(searchRefreshTask);
+                refreshHandler.postDelayed(searchRefreshTask, 220L);
             }
 
             @Override
@@ -4722,20 +4773,103 @@ public class MainActivity extends Activity {
                 .apply();
     }
 
-    // Copie de secours interne, mise à jour à chaque démarrage et
-    // juste avant le téléchargement d'une mise à jour.
+    // Copie de secours interne. 2.3 : elle ne bloque plus
+    // l'interface (thread d'arrière-plan, demandes regroupées)
+    // et n'est réécrite que si les données ont changé.
     private void saveAutoBackup() {
-        try {
-            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-            JSONArray history = new JSONArray(prefs.getString(HISTORY, "[]"));
-            if (history.length() == 0
-                    && prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0) == 0) {
+        synchronized (this) {
+            if (autoBackupRunning) {
+                autoBackupQueued = true;
                 return;
             }
+            autoBackupRunning = true;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    saveAutoBackupNow();
+                } finally {
+                    boolean again;
+                    synchronized (MainActivity.this) {
+                        again = autoBackupQueued;
+                        autoBackupQueued = false;
+                        autoBackupRunning = false;
+                    }
+                    if (again) saveAutoBackup();
+                }
+            }
+        }).start();
+    }
+
+    private void saveAutoBackupNow() {
+        try {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            String historyRaw = prefs.getString(HISTORY, "[]");
+            if (historyRaw == null) historyRaw = "[]";
+            String stateRaw =
+                    prefs.getString(CONVERSATION_STATE, "{}");
+            if (stateRaw == null) stateRaw = "{}";
+            String markovRaw = prefs.getString(WA_BOT_MARKOV, "");
+            if (markovRaw == null) markovRaw = "";
+            int sentences =
+                    prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0);
+            if (historyRaw.trim().length() <= 2 && sentences == 0) {
+                return;
+            }
+            String fingerprint = historyRaw.length() + ":"
+                    + historyRaw.hashCode() + "|"
+                    + stateRaw.length() + ":" + stateRaw.hashCode()
+                    + "|" + markovRaw.length() + ":"
+                    + markovRaw.hashCode() + "|" + sentences + "|"
+                    + prefs.getInt("accent_color", WA_GREEN_LIGHT)
+                    + "|" + prefs.getBoolean("discreet_mode", false);
+            synchronized (this) {
+                if (fingerprint.equals(lastAutoBackupFingerprint)) {
+                    return;
+                }
+            }
+            String backup;
+            String trimmedHistory = historyRaw.trim();
+            String trimmedState = stateRaw.trim();
+            String trimmedMarkov = markovRaw.trim();
+            if (trimmedHistory.startsWith("[")
+                    && trimmedState.startsWith("{")) {
+                // Réutilise les JSON déjà stockés tels quels :
+                // aucun reparse des 2000 éléments.
+                StringBuilder builder = new StringBuilder();
+                builder.append("{\"app\":\"WA Companion\"");
+                builder.append(",\"exportedAt\":")
+                        .append(System.currentTimeMillis());
+                builder.append(",\"").append(HISTORY).append("\":")
+                        .append(trimmedHistory);
+                builder.append(",\"").append(CONVERSATION_STATE)
+                        .append("\":").append(trimmedState);
+                builder.append(",\"accent_color\":").append(
+                        prefs.getInt("accent_color", WA_GREEN_LIGHT));
+                builder.append(",\"discreet_mode\":").append(
+                        prefs.getBoolean("discreet_mode", false));
+                if (trimmedMarkov.startsWith("{")) {
+                    builder.append(",\"").append(WA_BOT_MARKOV)
+                            .append("\":").append(trimmedMarkov);
+                }
+                builder.append(",\"")
+                        .append(WA_BOT_MARKOV_SENTENCES)
+                        .append("\":").append(sentences);
+                builder.append("}");
+                backup = builder.toString();
+            } else {
+                backup = buildBackupJson().toString();
+            }
             prefs.edit()
-                    .putString(AUTO_BACKUP, buildBackupJson().toString())
-                    .putLong(AUTO_BACKUP_TIME, System.currentTimeMillis())
+                    .putString(AUTO_BACKUP, backup)
+                    .putLong(AUTO_BACKUP_TIME,
+                            System.currentTimeMillis())
                     .apply();
+            synchronized (this) {
+                lastAutoBackupFingerprint = fingerprint;
+            }
         } catch (Exception e) {
             // Sauvegarde automatique silencieuse : en cas d'échec,
             // l'export manuel reste disponible.
@@ -4777,6 +4911,7 @@ public class MainActivity extends Activity {
                     .putBoolean("discreet_mode",
                             backup.optBoolean("discreet_mode", false))
                     .apply();
+            invalidateDataCaches();
             restoreBotModelFromBackup(backup);
         } catch (Exception e) {
             // Restauration silencieuse : l'import manuel reste possible.
@@ -4784,7 +4919,9 @@ public class MainActivity extends Activity {
     }
 
     private void downloadUpdate(final String apkUrl) {
-        saveAutoBackup();
+        // Avant une mise à jour, la copie de secours doit être
+        // terminée : écriture synchrone, seulement si changée.
+        saveAutoBackupNow();
         final DownloadManager manager = (DownloadManager)
                 getSystemService(Context.DOWNLOAD_SERVICE);
         if (manager == null) {
@@ -4937,6 +5074,7 @@ public class MainActivity extends Activity {
                     .putBoolean("discreet_mode",
                             backup.optBoolean("discreet_mode", false))
                     .apply();
+            invalidateDataCaches();
             restoreBotModelFromBackup(backup);
             toast("Mémoire importée.");
             recreate();
@@ -5337,7 +5475,8 @@ public class MainActivity extends Activity {
 
     // Parse l'export, identifie Vioue et la conversation
     // cible, puis fusionne. Dialogue seulement si nécessaire.
-    private void startChatImport(String text, String fileName) {
+    private void startChatImport(final String text,
+                                 final String fileName) {
         if (text == null || text.trim().isEmpty()) {
             toast("Fichier vide, rien à importer.");
             return;
@@ -5346,7 +5485,31 @@ public class MainActivity extends Activity {
             toast("Discussion trop grosse pour l'import.");
             return;
         }
-        final ParsedExport parsed = parseWhatsAppExport(text);
+        if (chatImportRunning) {
+            toast("Un import est déjà en cours...");
+            return;
+        }
+        chatImportRunning = true;
+        toast("Analyse de la discussion...");
+        // 2.3 : l'analyse d'un gros export ne bloque plus
+        // l'interface.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final ParsedExport parsed = parseWhatsAppExport(text);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        chatImportRunning = false;
+                        continueChatImport(parsed, fileName);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void continueChatImport(final ParsedExport parsed,
+                                    String fileName) {
         if (parsed.messages.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("Format non reconnu")
@@ -5364,8 +5527,6 @@ public class MainActivity extends Activity {
         final String otherFromFile = otherNameFromFileName(fileName);
         String self = identifySelf(parsed, otherFromFile);
         if (self == null && parsed.senders.size() > 1) {
-            // Ambigu (groupe ou aucun indice) : on demande,
-            // on ne devine jamais au hasard.
             final ArrayList<String> names =
                     new ArrayList<String>(parsed.senders.keySet());
             String[] labels = new String[names.size() + 1];
@@ -5561,30 +5722,70 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void mergeChatImport(ParsedExport parsed, String self,
-                                 String contact, String packageName) {
+    private void mergeChatImport(final ParsedExport parsed,
+                                 final String self,
+                                 final String contact,
+                                 final String packageName) {
+        if (chatImportRunning) {
+            toast("Un import est déjà en cours...");
+            return;
+        }
+        chatImportRunning = true;
+        toast("Import en cours...");
+        // 2.3 : fusion, déduplication, sauvegarde et copie de
+        // secours en arrière-plan ; l'interface reste fluide.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String result = mergeChatImportNow(parsed, self,
+                        contact, packageName);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        chatImportRunning = false;
+                        lastRenderedSnapshot = "";
+                        refreshIfChanged();
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Discussion importée")
+                                .setMessage(result)
+                                .setPositiveButton("Voir", null)
+                                .show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String mergeChatImportNow(ParsedExport parsed, String self,
+                                      String contact,
+                                      String packageName) {
         ArrayList<NotificationItem> items = loadNotifications();
         String convKey = packageName + "|"
                 + contact.trim().toLowerCase(Locale.ROOT);
 
         java.util.HashSet<String> existingKeys =
                 new java.util.HashSet<String>();
-        ArrayList<String> existingSignatures =
-                new ArrayList<String>();
-        ArrayList<Long> existingTimes = new ArrayList<Long>();
+        // Dédup par signature : chaque signature ne porte que
+        // les heures de ses occurrences (consommation unique,
+        // pour garder les vrais messages répétés). Fini la
+        // boucle quadratique sur toute la conversation.
+        java.util.HashMap<String, ArrayList<Long>> existingBySignature =
+                new java.util.HashMap<String, ArrayList<Long>>();
         for (int i = 0; i < items.size(); i++) {
             NotificationItem item = items.get(i);
             existingKeys.add(item.key);
             if (conversationKey(item).equals(convKey)) {
-                existingSignatures.add(importSignature(item, contact));
-                existingTimes.add(Long.valueOf(item.time));
+                String signature = importSignature(item, contact);
+                ArrayList<Long> times =
+                        existingBySignature.get(signature);
+                if (times == null) {
+                    times = new ArrayList<Long>();
+                    existingBySignature.put(signature, times);
+                }
+                times.add(Long.valueOf(item.time));
             }
         }
-        boolean[] consumed = new boolean[existingSignatures.size()];
 
-        // Occurrences identiques dans l'export (même minute,
-        // même texte) : la clé déterministe les distingue, et
-        // un réimport du même fichier retombe sur les mêmes.
         java.util.HashMap<String, Integer> occurrences =
                 new java.util.HashMap<String, Integer>();
         int imported = 0;
@@ -5612,14 +5813,15 @@ public class MainActivity extends Activity {
                 continue;
             }
             boolean duplicate = false;
-            for (int j = 0; j < existingSignatures.size(); j++) {
-                if (consumed[j]) continue;
-                if (signature.equals(existingSignatures.get(j))
-                        && Math.abs(existingTimes.get(j).longValue()
-                                - message.time) <= 120000L) {
-                    consumed[j] = true;
-                    duplicate = true;
-                    break;
+            ArrayList<Long> times = existingBySignature.get(signature);
+            if (times != null) {
+                for (int j = 0; j < times.size(); j++) {
+                    if (Math.abs(times.get(j).longValue()
+                            - message.time) <= 120000L) {
+                        times.remove(j);
+                        duplicate = true;
+                        break;
+                    }
                 }
             }
             if (duplicate) {
@@ -5661,7 +5863,6 @@ public class MainActivity extends Activity {
         }
         saveNotifications(items);
 
-        // L'historique importé n'est pas « à répondre ».
         if (latestImported > 0) {
             Conversation conversation = new Conversation();
             conversation.key = convKey;
@@ -5674,9 +5875,7 @@ public class MainActivity extends Activity {
             }
             updateState(conversation, "manualTodo", false);
         }
-        saveAutoBackup();
-        lastRenderedSnapshot = "";
-        refreshIfChanged();
+        saveAutoBackupNow();
 
         StringBuilder result = new StringBuilder();
         result.append(imported).append(" message")
@@ -5705,11 +5904,7 @@ public class MainActivity extends Activity {
                 + "apparaissent après cet import. En temps réel, "
                 + "WA Companion voit les notifications et les "
                 + "réponses envoyées depuis l'app.");
-        new AlertDialog.Builder(this)
-                .setTitle("Discussion importée")
-                .setMessage(result.toString())
-                .setPositiveButton("Voir", null)
-                .show();
+        return result.toString();
     }
 
     // Signature d'un élément stocké, comparable à celle d'un
@@ -5986,13 +6181,17 @@ public class MainActivity extends Activity {
     }
 
     private void displayNotifications() {
+        ArrayList<NotificationItem> items = loadNotifications();
+        displayNotifications(items, buildConversations(items));
+    }
+
+    private void displayNotifications(
+            ArrayList<NotificationItem> items,
+            ArrayList<Conversation> conversations) {
         if (notificationList == null) {
             return;
         }
-
         notificationList.removeAllViews();
-        ArrayList<NotificationItem> items = loadNotifications();
-        ArrayList<Conversation> conversations = buildConversations(items);
 
         int todoCount = 0;
         int replyCount = 0;
@@ -6280,6 +6479,18 @@ public class MainActivity extends Activity {
         }
         openConversationKey = conversation.key;
         lastConversationSignature = conversationSignature(conversation);
+        if (!conversation.key.equals(visibleConversationKey)) {
+            visibleConversationKey = conversation.key;
+            visibleConversationLimit = CONVERSATION_PAGE_SIZE;
+            visibleConversationItemCount = conversation.items.size();
+        } else if (conversation.items.size()
+                > visibleConversationItemCount) {
+            // Nouveaux messages en direct : la fenêtre grandit
+            // d'autant pour ne pas faire disparaître le haut.
+            visibleConversationLimit += conversation.items.size()
+                    - visibleConversationItemCount;
+            visibleConversationItemCount = conversation.items.size();
+        }
         // Envoi automatique du message en attente, seulement si
         // Vioue l'a explicitement activé pour cette conversation.
         if (findReplyTarget(conversation) != null
@@ -6347,9 +6558,15 @@ public class MainActivity extends Activity {
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleCol.addView(makeText(
                 displayName(conversation), 17, TEXT_PRIMARY, true));
+        int visibleCount = Math.min(visibleConversationLimit,
+                conversation.items.size());
         titleCol.addView(makeText(
                 conversation.items.size()
-                        + " élément(s) local(aux) • notifications et réponses de l'app",
+                        + " élément(s) local(aux)"
+                        + (visibleCount < conversation.items.size()
+                                ? " • " + visibleCount + " affichés"
+                                : "")
+                        + " • notifications et réponses de l'app",
                 11, TEXT_SECONDARY, false));
         header.addView(titleCol, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -6370,7 +6587,64 @@ public class MainActivity extends Activity {
         bubbles.setOrientation(LinearLayout.VERTICAL);
         bubbles.setPadding(dp(2), dp(4), dp(2), dp(4));
 
-        for (int i = conversation.items.size() - 1; i >= 0; i--) {
+        final int hiddenCount = conversation.items.size()
+                - visibleCount;
+        if (hiddenCount > 0) {
+            TextView olderBtn = makeText(
+                    "Afficher les messages plus anciens ("
+                            + hiddenCount + " restants)",
+                    13, accentColor, true);
+            olderBtn.setGravity(Gravity.CENTER);
+            olderBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+            olderBtn.setMinHeight(dp(48));
+            olderBtn.setBackground(roundBox(SURFACE_DARK, 12));
+            olderBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    int oldScrollY = conversationBubbleScroll == null
+                            ? 0 : conversationBubbleScroll.getScrollY();
+                    int oldHeight = conversationBubbleScroll == null
+                            || conversationBubbleScroll.getChildCount() == 0
+                            ? 0 : conversationBubbleScroll
+                                    .getChildAt(0).getHeight();
+                    String draftNow = conversationReplyField == null
+                            ? null : conversationReplyField.getText()
+                                    .toString();
+                    boolean focusNow = conversationReplyField != null
+                            && conversationReplyField.hasFocus();
+                    visibleConversationLimit += 150;
+                    showConversationDialog(conversation, draftNow,
+                            focusNow, false, oldScrollY);
+                    if (conversationBubbleScroll != null) {
+                        final ScrollView scrollNow =
+                                conversationBubbleScroll;
+                        final int baseY = oldScrollY;
+                        final int baseHeight = oldHeight;
+                        scrollNow.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                int newHeight =
+                                        scrollNow.getChildCount() == 0
+                                                ? baseHeight
+                                                : scrollNow.getChildAt(0)
+                                                        .getHeight();
+                                scrollNow.scrollTo(0, baseY
+                                        + Math.max(0,
+                                                newHeight - baseHeight));
+                            }
+                        });
+                    }
+                }
+            });
+            LinearLayout.LayoutParams olderLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            olderLp.bottomMargin = dp(10);
+            bubbles.addView(olderBtn, olderLp);
+        }
+
+        for (int i = visibleCount - 1; i >= 0; i--) {
             NotificationItem item = conversation.items.get(i);
             boolean own = isOwn(item);
             String text = own && item.message.startsWith("Moi : ")
@@ -6533,7 +6807,7 @@ public class MainActivity extends Activity {
 
                 @Override
                 public void onTextChanged(CharSequence s, int start, int before, int count) {
-                    updateState(conversation, "draft",
+                    scheduleDraftSave(conversation,
                             s == null ? "" : s.toString());
                 }
 
@@ -6810,8 +7084,12 @@ public class MainActivity extends Activity {
     }
 
     private void closeConversation() {
+        flushPendingDraft();
         openConversationKey = null;
-        lastConversationSignature = "";
+        lastConversationSignature = 0L;
+        visibleConversationKey = null;
+        visibleConversationLimit = CONVERSATION_PAGE_SIZE;
+        visibleConversationItemCount = 0;
         conversationReplyField = null;
         conversationBubbleScroll = null;
         createInterface();
@@ -6989,6 +7267,8 @@ public class MainActivity extends Activity {
 
     private ArrayList<Conversation> buildConversations(
             ArrayList<NotificationItem> items) {
+        java.util.HashSet<String> activeReplyKeys =
+                WhatsAppNotificationListener.activeReplyKeys();
         LinkedHashMap<String, Conversation> map =
                 new LinkedHashMap<String, Conversation>();
         for (int i = 0; i < items.size(); i++) {
@@ -7003,6 +7283,10 @@ public class MainActivity extends Activity {
                 map.put(key, conversation);
             }
             conversation.items.add(item);
+            if (conversation.replyTarget == null
+                    && activeReplyKeys.contains(item.key)) {
+                conversation.replyTarget = item;
+            }
             if (conversation.latest == null
                     || item.time > conversation.latest.time) {
                 conversation.latest = item;
@@ -7066,8 +7350,12 @@ public class MainActivity extends Activity {
             return true;
         }
         for (int i = 0; i < conversation.items.size(); i++) {
-            if (normalizeForSearch(conversation.items.get(i).message)
-                    .contains(query)) {
+            NotificationItem item = conversation.items.get(i);
+            if (item.normalizedMessage == null) {
+                item.normalizedMessage =
+                        normalizeForSearch(item.message);
+            }
+            if (item.normalizedMessage.contains(query)) {
                 return true;
             }
         }
@@ -7075,11 +7363,8 @@ public class MainActivity extends Activity {
     }
 
     private NotificationItem findReplyTarget(Conversation conversation) {
-        for (int i = 0; i < conversation.items.size(); i++) {
-            NotificationItem item = conversation.items.get(i);
-            if (WhatsAppNotificationListener.canReply(item.key)) {
-                return item;
-            }
+        if (conversation.replyTarget != null) {
+            return conversation.replyTarget;
         }
         // Canal par conversation : après un premier envoi, la clé
         // de notification change souvent, mais le PendingIntent de
@@ -7142,13 +7427,16 @@ public class MainActivity extends Activity {
     }
 
     private void checkPendingMessages() {
+        checkPendingMessages(buildConversations(loadNotifications()));
+    }
+
+    private void checkPendingMessages(
+            ArrayList<Conversation> conversations) {
         if (checkingPending || newConversationOpen) {
             return;
         }
         checkingPending = true;
         try {
-            ArrayList<Conversation> conversations =
-                    buildConversations(loadNotifications());
             for (int i = 0; i < conversations.size(); i++) {
                 final Conversation conversation = conversations.get(i);
                 String pending = stateString(conversation,
@@ -7236,14 +7524,62 @@ public class MainActivity extends Activity {
         return name.startsWith("groupe ") || name.startsWith("group ");
     }
 
+    // Brouillon débouncé : écrit après une courte pause de
+    // frappe, et forcé à la fermeture/pause pour ne rien perdre.
+    private void scheduleDraftSave(Conversation conversation,
+                                   String text) {
+        pendingDraftConversation = conversation;
+        pendingDraftText = text;
+        refreshHandler.removeCallbacks(draftSaveTask);
+        refreshHandler.postDelayed(draftSaveTask, 600L);
+    }
+
+    private void flushPendingDraft() {
+        refreshHandler.removeCallbacks(draftSaveTask);
+        if (pendingDraftConversation != null
+                && pendingDraftText != null) {
+            Conversation conversation = pendingDraftConversation;
+            String text = pendingDraftText;
+            pendingDraftConversation = null;
+            pendingDraftText = null;
+            updateState(conversation, "draft", text);
+        }
+    }
+
+    private void cancelPendingDraft() {
+        refreshHandler.removeCallbacks(draftSaveTask);
+        pendingDraftConversation = null;
+        pendingDraftText = null;
+    }
+
     private JSONObject loadConversationState() {
-        try {
+        synchronized (WhatsAppNotificationListener.HISTORY_LOCK) {
             String data = getSharedPreferences(PREFS, MODE_PRIVATE)
                     .getString(CONVERSATION_STATE, "{}");
-            return new JSONObject(data == null ? "{}" : data);
-        } catch (JSONException e) {
-            return new JSONObject();
+            if (data == null) data = "{}";
+            if (cachedConversationState != null
+                    && data.equals(cachedStateRaw)) {
+                return cachedConversationState;
+            }
+            try {
+                cachedConversationState = new JSONObject(data);
+            } catch (JSONException e) {
+                cachedConversationState = new JSONObject();
+            }
+            cachedStateRaw = data;
+            return cachedConversationState;
         }
+    }
+
+    private void invalidateDataCaches() {
+        synchronized (WhatsAppNotificationListener.HISTORY_LOCK) {
+            cachedHistoryRaw = null;
+            cachedHistoryItems = null;
+            cachedStateRaw = null;
+            cachedConversationState = null;
+            cachedStateFingerprintRaw = null;
+        }
+        lastAutoBackupFingerprint = "";
     }
 
     private JSONObject stateFor(Conversation conversation, boolean create) {
@@ -7275,6 +7611,15 @@ public class MainActivity extends Activity {
 
     private void updateState(
             Conversation conversation, String key, Object value) {
+        if ("draft".equals(key)
+                && pendingDraftConversation != null
+                && conversation.key.equals(
+                        pendingDraftConversation.key)
+                && !String.valueOf(value).equals(pendingDraftText)) {
+            // Écriture explicite (envoi, message en attente) :
+            // elle remplace le brouillon débouncé en attente.
+            cancelPendingDraft();
+        }
         try {
             JSONObject all = loadConversationState();
             JSONObject state = all.optJSONObject(conversation.key);
@@ -7283,9 +7628,14 @@ public class MainActivity extends Activity {
             }
             state.put(key, value);
             all.put(conversation.key, state);
+            String raw = all.toString();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString(CONVERSATION_STATE, all.toString())
+                    .putString(CONVERSATION_STATE, raw)
                     .apply();
+            synchronized (WhatsAppNotificationListener.HISTORY_LOCK) {
+                cachedStateRaw = raw;
+                cachedConversationState = all;
+            }
         } catch (JSONException e) {
             // État local ignoré si le JSON est invalide.
         }
@@ -7363,21 +7713,22 @@ public class MainActivity extends Activity {
     }
 
     private ArrayList<NotificationItem> loadNotificationsLocked() {
-        ArrayList<NotificationItem> items = new ArrayList<>();
-        boolean historyChanged = false;
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         String data = prefs.getString(HISTORY, "[]");
         if (data == null) data = "[]";
-
+        if (cachedHistoryItems != null
+                && data.equals(cachedHistoryRaw)) {
+            return new ArrayList<NotificationItem>(cachedHistoryItems);
+        }
+        ArrayList<NotificationItem> items = new ArrayList<>();
+        boolean historyChanged = false;
         try {
             JSONArray array = new JSONArray(data);
-
             for (int i = 0; i < array.length(); i++) {
                 JSONObject object = array.optJSONObject(i);
                 if (object == null) {
                     continue;
                 }
-
                 NotificationItem item = new NotificationItem();
                 item.key = object.optString("key", "");
                 item.contact = object.optString("contact", "WhatsApp");
@@ -7385,7 +7736,6 @@ public class MainActivity extends Activity {
                 item.time = object.optLong("time", 0);
                 item.packageName = object.optString(
                         "package", "com.whatsapp");
-
                 String cleanedContact = cleanContact(item.contact);
                 String cleanedMessage =
                         cleanMessage(cleanedContact, item.message);
@@ -7395,20 +7745,21 @@ public class MainActivity extends Activity {
                 }
                 item.contact = cleanedContact;
                 item.message = cleanedMessage;
-
                 if (isTechnicalStored(item)) {
                     historyChanged = true;
                     continue;
                 }
                 items.add(item);
             }
-
         } catch (JSONException e) {
             // Historique invalide : liste vide.
         }
-
         if (historyChanged) {
             saveNotificationsLocked(items);
+        } else {
+            cachedHistoryRaw = data;
+            cachedHistoryItems =
+                    new ArrayList<NotificationItem>(items);
         }
         return items;
     }
@@ -7421,11 +7772,9 @@ public class MainActivity extends Activity {
 
     private void saveNotificationsLocked(ArrayList<NotificationItem> items) {
         JSONArray array = new JSONArray();
-
         for (int i = 0; i < items.size(); i++) {
             NotificationItem item = items.get(i);
             JSONObject object = new JSONObject();
-
             try {
                 object.put("key", item.key);
                 object.put("contact", item.contact);
@@ -7437,11 +7786,13 @@ public class MainActivity extends Activity {
                 // Élément invalide ignoré.
             }
         }
-
+        String raw = array.toString();
         getSharedPreferences(PREFS, MODE_PRIVATE)
                 .edit()
-                .putString(HISTORY, array.toString())
+                .putString(HISTORY, raw)
                 .apply();
+        cachedHistoryRaw = raw;
+        cachedHistoryItems = new ArrayList<NotificationItem>(items);
     }
 
     private void confirmDelete(final NotificationItem item) {
@@ -7510,6 +7861,7 @@ public class MainActivity extends Activity {
                                         .edit()
                                         .remove(CONVERSATION_STATE)
                                         .apply();
+                                invalidateDataCaches();
                                 lastRenderedSnapshot = "";
                                 refreshIfChanged();
 
@@ -8106,6 +8458,7 @@ public class MainActivity extends Activity {
         boolean manualTodo = false;
         boolean todo = false;
         int unreadCount = 0;
+        NotificationItem replyTarget = null;
     }
 
     private static class NotificationItem {
@@ -8114,5 +8467,6 @@ public class MainActivity extends Activity {
         String message = "";
         long time = 0;
         String packageName = "com.whatsapp";
+        String normalizedMessage = null;
     }
 }

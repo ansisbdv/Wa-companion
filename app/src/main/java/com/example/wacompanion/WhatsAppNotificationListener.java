@@ -66,6 +66,24 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             7L * 24L * 60L * 60L * 1000L;
     private static final int MAX_CACHED_CONVERSATIONS = 100;
     private static volatile WhatsAppNotificationListener instance;
+    // Révision des données visibles par l'interface (historique
+    // et canaux de réponse) : MainActivity s'en sert comme
+    // empreinte légère au lieu de reparcourir 2000 messages.
+    private static volatile long dataRevision = 0L;
+
+    public static long dataRevision() {
+        return dataRevision;
+    }
+
+    private static void bumpDataRevision() {
+        dataRevision++;
+    }
+
+    public static java.util.HashSet<String> activeReplyKeys() {
+        synchronized (ACTIVE_REPLIES) {
+            return new java.util.HashSet<String>(ACTIVE_REPLIES.keySet());
+        }
+    }
 
     private static class ReplyAction {
         final PendingIntent pendingIntent;
@@ -100,6 +118,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 CONVERSATION_REPLIES.remove(entry.getKey());
                 CONTENT_INTENTS.remove(entry.getKey());
                 iterator.remove();
+                bumpDataRevision();
             }
         }
         while (CONVERSATION_REPLIES.size()
@@ -118,6 +137,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             CONVERSATION_REPLIES.remove(oldestKey);
             CONTENT_INTENTS.remove(oldestKey);
             CACHE_TIMES.remove(oldestKey);
+            bumpDataRevision();
         }
     }
 
@@ -209,6 +229,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                     CONVERSATION_REPLIES.remove(action.conversationKey);
                     CACHE_TIMES.remove(action.conversationKey);
                 }
+                bumpDataRevision();
             }
             return false;
         }
@@ -233,6 +254,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         } catch (Exception e) {
             synchronized (ACTIVE_REPLIES) {
                 CONTENT_INTENTS.remove(conversationKey);
+                bumpDataRevision();
             }
             return false;
         }
@@ -259,6 +281,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
 
         synchronized (ACTIVE_REPLIES) {
             ACTIVE_REPLIES.remove(notificationKey);
+            bumpDataRevision();
         }
     }
 
@@ -280,6 +303,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             CONVERSATION_REPLIES.clear();
             CONTENT_INTENTS.clear();
             CACHE_TIMES.clear();
+            bumpDataRevision();
         }
     }
 
@@ -293,6 +317,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             CONVERSATION_REPLIES.clear();
             CONTENT_INTENTS.clear();
             CACHE_TIMES.clear();
+            bumpDataRevision();
         }
         super.onDestroy();
     }
@@ -316,6 +341,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             // Il expirera tout seul ou sera retiré si un envoi
             // échoue vraiment.
             ACTIVE_REPLIES.remove(key);
+            bumpDataRevision();
         }
 
         // La notification n'est plus active : la trace de suppression
@@ -349,6 +375,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             if (usableContact && notification.contentIntent != null) {
                 CONTENT_INTENTS.put(convKey, notification.contentIntent);
                 CACHE_TIMES.put(convKey, System.currentTimeMillis());
+                bumpDataRevision();
             }
         }
         Notification.Action[] actions = notification.actions;
@@ -375,6 +402,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                                             System.currentTimeMillis());
                                     pruneCachesLocked();
                                 }
+                                bumpDataRevision();
                             }
                             return;
                         }
@@ -389,6 +417,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         if (key != null && !key.isEmpty()) {
             synchronized (ACTIVE_REPLIES) {
                 ACTIVE_REPLIES.remove(key);
+                bumpDataRevision();
             }
         }
     }
@@ -512,6 +541,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                     // ne pas la réenregistrer.
                     synchronized (ACTIVE_REPLIES) {
                         ACTIVE_REPLIES.remove(notificationKey);
+                        bumpDataRevision();
                     }
                     return;
                 }
@@ -535,10 +565,14 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             // notification, message importé, ou même message revu
             // à chaque mise à jour de la notification cumulative.
             List<JSONObject> keptOld = new ArrayList<JSONObject>();
-            List<String> keptSignatures = new ArrayList<String>();
-            List<Long> keptTimes = new ArrayList<Long>();
+            // Signatures seulement pour cette conversation, en
+            // table de hachage : avant, chaque synchronisation
+            // normalisait les 2000 messages stockés.
+            Map<String, List<Long>> keptBySignature =
+                    new HashMap<String, List<Long>>();
             java.util.HashSet<String> keptKeys =
                     new java.util.HashSet<String>();
+            boolean historyDirty = false;
             for (int i = 0; i < oldHistory.length(); i++) {
                 JSONObject oldItem = oldHistory.optJSONObject(i);
                 if (oldItem == null) continue;
@@ -557,23 +591,32 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 if (!notificationKey.isEmpty()
                         && notificationKey.equals(oldKey)) {
                     if (coveredByNew(oldMessage, newItems)) {
+                        historyDirty = true;
                         continue;
                     }
                     try {
                         oldItem.put("key", oldKey + "#" + oldTime);
                         oldKey = oldKey + "#" + oldTime;
+                        historyDirty = true;
                     } catch (JSONException ignored) {
                     }
                 }
                 keptOld.add(oldItem);
                 keptKeys.add(oldKey);
-                keptSignatures.add(storedSignature(oldPackage,
-                        oldContact, oldMessage));
-                keptTimes.add(Long.valueOf(oldTime));
+                if (packageName.equals(oldPackage)
+                        && contact.equalsIgnoreCase(oldContact)) {
+                    String signature = storedSignature(oldPackage,
+                            oldContact, oldMessage);
+                    List<Long> times = keptBySignature.get(signature);
+                    if (times == null) {
+                        times = new ArrayList<Long>();
+                        keptBySignature.put(signature, times);
+                    }
+                    times.add(Long.valueOf(oldTime));
+                }
             }
 
             List<JSONObject> items = new ArrayList<JSONObject>();
-            boolean[] oldConsumed = new boolean[keptOld.size()];
             for (int i = 0; i < newItems.size(); i++) {
                 JSONObject item = newItems.get(i);
                 String key = item.optString("key", "");
@@ -592,20 +635,26 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 // bulle). Chaque élément stocké ne couvre qu'un
                 // seul doublon, pour garder les vrais répétés.
                 boolean duplicate = false;
-                for (int j = 0; j < keptOld.size(); j++) {
-                    if (oldConsumed[j]) continue;
-                    if (newSignatures.get(i).equals(
-                            keptSignatures.get(j))
-                            && Math.abs(keptTimes.get(j).longValue()
-                                    - time) <= 120000L) {
-                        oldConsumed[j] = true;
-                        duplicate = true;
-                        break;
+                List<Long> times =
+                        keptBySignature.get(newSignatures.get(i));
+                if (times != null) {
+                    for (int j = 0; j < times.size(); j++) {
+                        if (Math.abs(times.get(j).longValue()
+                                - time) <= 120000L) {
+                            times.remove(j);
+                            duplicate = true;
+                            break;
+                        }
                     }
                 }
                 if (!duplicate) {
                     items.add(item);
                 }
+            }
+            if (items.isEmpty() && !historyDirty) {
+                // Synchronisation sans nouveauté : ne pas trier
+                // ni réécrire les 2000 éléments.
+                return;
             }
             items.addAll(keptOld);
 
@@ -624,6 +673,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 newHistory.put(items.get(i));
             }
             prefs.edit().putString(HISTORY, newHistory.toString()).apply();
+            bumpDataRevision();
         }
     }
 
