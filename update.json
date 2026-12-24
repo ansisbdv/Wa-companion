@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.1/WA-Companion.apk",
-  "notes": "WA-Bot réfléchit : il essaie plusieurs phrases, les note, se relit et garde la meilleure. Dis-lui « réfléchis » pour voir son raisonnement, « aide-moi à choisir pizza ou burger », ou « explique 20 % de 50 ». Et ce qu'il a appris de tes phrases est maintenant inclus dans la sauvegarde et l'export, pour ne pas le perdre même en désinstallant.",
-  "versionCode": 12,
-  "versionName": "2.1"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.2/WA-Companion.apk",
+  "notes": "Tes messages WhatsApp aussi : WA Companion lit mieux les notifications (chaque message séparé, tes réponses reconnues comme « Moi »), et tu peux importer une discussion exportée depuis WhatsApp (discussion → ⋮ → Plus → Exporter la discussion → Sans médias, puis partage le fichier vers WA Companion ou Paramètres → Importer une discussion WhatsApp). Tes messages envoyés dans WhatsApp apparaissent après cet import, fusion sans doublons, 100 % en local. En temps réel, WA Companion voit les notifications et les réponses envoyées depuis l'app.",
+  "versionCode": 13,
+  "versionName": "2.2"
 }
