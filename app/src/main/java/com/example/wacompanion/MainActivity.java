@@ -4,6 +4,8 @@ import android.app.ActionBar;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -47,6 +49,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -68,6 +71,9 @@ public class MainActivity extends Activity {
     private static final String AUTO_BACKUP = "auto_backup";
     private static final String AUTO_BACKUP_TIME = "auto_backup_time";
     private static final long REFRESH_INTERVAL_MS = 1000L;
+    private static final int REQUEST_IMPORT_FILE = 4101;
+    // Une seule détection presse-papiers par lancement de l'application.
+    private static boolean clipboardCheckDone = false;
     // Adresse du fichier de version publié avec chaque mise à jour.
     // Elle sera remplie quand l'hébergement des versions sera créé.
     private static final String UPDATE_INFO_URL =
@@ -154,6 +160,7 @@ public class MainActivity extends Activity {
         refreshIfChanged();
         refreshHandler.removeCallbacks(autoRefreshTask);
         refreshHandler.postDelayed(autoRefreshTask, REFRESH_INTERVAL_MS);
+        checkClipboardForBackup();
     }
 
     @Override
@@ -684,8 +691,27 @@ public class MainActivity extends Activity {
         });
         updateCard.addView(importBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        add(updateCard, makeText("", 4, TEXT_SECONDARY, false), 6);
+
+        Button importFileBtn = new Button(this);
+        importFileBtn.setText("Importer depuis un fichier");
+        importFileBtn.setTextColor(TEXT_PRIMARY);
+        importFileBtn.setTextSize(14);
+        importFileBtn.setAllCaps(false);
+        importFileBtn.setBackground(roundBox(BG_DARK, 12));
+        importFileBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openImportFilePicker();
+            }
+        });
+        updateCard.addView(importFileBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         add(updateCard, makeText(
-                "Exporte avant de changer d'installation : l'export contient "
+                "Astuce : copie le texte d'une ancienne sauvegarde, puis "
+                        + "rouvre WA Companion : l'import te sera proposé "
+                        + "automatiquement. Exporte avant de changer "
+                        + "d'installation : l'export contient "
                         + "tes conversations locales, à garder pour toi.",
                 12, TEXT_SECONDARY, false), 0);
         add(page, updateCard, 16);
@@ -1012,6 +1038,134 @@ public class MainActivity extends Activity {
             recreate();
         } catch (Exception e) {
             toast("Import impossible : texte invalide.");
+        }
+    }
+
+
+    // Détection automatique : si le presse-papiers contient une
+    // sauvegarde WA Companion différente de l'historique actuel,
+    // on propose l'import. Jamais d'import sans confirmation.
+    private void checkClipboardForBackup() {
+        if (clipboardCheckDone) {
+            return;
+        }
+        clipboardCheckDone = true;
+        try {
+            ClipboardManager clipboard = (ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip()) {
+                return;
+            }
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return;
+            }
+            CharSequence clipText = clip.getItemAt(0).coerceToText(this);
+            if (clipText == null) {
+                return;
+            }
+            final String text = clipText.toString().trim();
+            if (!text.startsWith("{") || text.length() > 5000000) {
+                return;
+            }
+            JSONObject backup = new JSONObject(text);
+            if (!"WA Companion".equals(backup.optString("app", ""))) {
+                return;
+            }
+            JSONArray backupHistory = backup.optJSONArray(HISTORY);
+            if (backupHistory == null || backupHistory.length() == 0) {
+                return;
+            }
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            JSONArray currentHistory =
+                    new JSONArray(prefs.getString(HISTORY, "[]"));
+            if (currentHistory.length() == backupHistory.length()
+                    && currentHistory.length() > 0) {
+                // Même taille et même message le plus récent :
+                // c'est déjà cette sauvegarde, rien à proposer.
+                JSONObject currentFirst = currentHistory.optJSONObject(0);
+                JSONObject backupFirst = backupHistory.optJSONObject(0);
+                if (currentFirst != null && backupFirst != null
+                        && currentFirst.optLong("time", 0)
+                                == backupFirst.optLong("time", 0)
+                        && currentFirst.optString("key", "")
+                                .equals(backupFirst.optString("key", ""))) {
+                    return;
+                }
+            }
+            int count = backupHistory.length();
+            String message = "Sauvegarde détectée dans le presse-papiers : "
+                    + count + (count > 1 ? " messages" : " message") + ".";
+            if (currentHistory.length() > 0) {
+                message += " L'import remplacera l'historique local actuel ("
+                        + currentHistory.length() + " éléments).";
+            }
+            message += " Importer automatiquement ?";
+            new AlertDialog.Builder(this)
+                    .setTitle("Anciens messages détectés")
+                    .setMessage(message)
+                    .setPositiveButton("Importer",
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int w) {
+                                    importLocalMemory(text);
+                                }
+                            })
+                    .setNegativeButton("Non merci", null)
+                    .show();
+        } catch (Exception e) {
+            // Presse-papiers illisible ou autre contenu : on ignore.
+        }
+    }
+
+    private void openImportFilePicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQUEST_IMPORT_FILE);
+        } catch (Exception e) {
+            toast("Impossible d'ouvrir le choix de fichier.");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_IMPORT_FILE
+                || resultCode != RESULT_OK || data == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        if (uri == null) {
+            toast("Aucun fichier choisi.");
+            return;
+        }
+        try {
+            InputStream stream = getContentResolver().openInputStream(uri);
+            if (stream == null) {
+                toast("Fichier illisible.");
+                return;
+            }
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(stream, "UTF-8"));
+            StringBuilder body = new StringBuilder();
+            char[] buffer = new char[8192];
+            int read;
+            while ((read = reader.read(buffer)) != -1) {
+                body.append(buffer, 0, read);
+                if (body.length() > 5000000) {
+                    reader.close();
+                    toast("Fichier trop gros pour une sauvegarde.");
+                    return;
+                }
+            }
+            reader.close();
+            importLocalMemory(body.toString());
+        } catch (Exception e) {
+            toast("Import impossible : fichier illisible.");
         }
     }
 
