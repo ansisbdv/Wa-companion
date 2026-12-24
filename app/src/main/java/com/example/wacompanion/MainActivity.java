@@ -96,6 +96,14 @@ public class MainActivity extends Activity {
     private static final long REFRESH_INTERVAL_MS = 1000L;
     private static final int REQUEST_IMPORT_FILE = 4101;
     private static final int REQUEST_PICK_PHONE = 4102;
+    private static final int REQUEST_IMPORT_CHAT = 4103;
+    // Plafond de mémoire locale (2.2 : relevé de 500 à 2000
+    // pour accueillir les discussions importées).
+    private static final int MAX_HISTORY_ITEMS = 2000;
+    // Nom de Vioue dans les exports WhatsApp, mémorisé après
+    // un premier choix dans un groupe.
+    private static final String WA_EXPORT_SELF_NAME =
+            "wa_export_self_name";
     // Une seule détection presse-papiers par lancement de l'application.
     private static boolean clipboardCheckDone = false;
     // Adresse du fichier de version publié avec chaque mise à jour.
@@ -161,6 +169,10 @@ public class MainActivity extends Activity {
     private String newConvMessageDraft = "";
     // Messages en attente déjà proposés, pour ne pas redemander
     // en boucle à chaque rafraîchissement.
+    // Conversation cible d'un import d'export WhatsApp lancé
+    // depuis ses Actions ; null depuis Paramètres/partage.
+    private String importChatTargetContact = null;
+    private String importChatTargetPackage = null;
     private final HashSet<String> pendingPrompted =
             new HashSet<String>();
     private boolean checkingPending = false;
@@ -225,6 +237,9 @@ public class MainActivity extends Activity {
 
         createInterface();
         saveAutoBackup();
+        if (savedInstanceState == null) {
+            handleShareIntent(getIntent());
+        }
 
         if (newConversationOpen && openConversationKey == null) {
             newConversationOpen = false;
@@ -331,7 +346,9 @@ public class MainActivity extends Activity {
         for (NotificationItem item : items) {
             snapshotBuilder.append(item.key).append("|");
             snapshotBuilder.append(item.contact).append("|");
-            snapshotBuilder.append(item.message).append("|");
+            snapshotBuilder.append(item.message.length())
+                    .append(":").append(item.message.hashCode())
+                    .append("|");
             snapshotBuilder.append(item.time).append("|");
             snapshotBuilder.append(
                     WhatsAppNotificationListener.canReply(item.key)
@@ -1755,8 +1772,8 @@ public class MainActivity extends Activity {
         // Mémoire / stockage.
         if (hasAny(command, "memoire", "stockage", "place",
                 "capacite", "limite", "plein")) {
-            int percent = counts[1] * 100 / 500;
-            botSay(counts[1] + " éléments sur 500 ("
+            int percent = counts[1] * 100 / MAX_HISTORY_ITEMS;
+            botSay(counts[1] + " éléments sur " + MAX_HISTORY_ITEMS + " ("
                     + percent + " %).");
             return;
         }
@@ -4334,7 +4351,7 @@ public class MainActivity extends Activity {
                 "WA Companion enregistre uniquement les aperçus des notifications WhatsApp. "
                         + "Réponse rapide disponible tant que la notification est active. "
                         + "Tes réponses envoyées depuis WA Companion sont enregistrées ici. "
-                        + "Les 500 derniers éléments de conversation sont conservés localement. "
+                        + "Les " + MAX_HISTORY_ITEMS + " derniers éléments de conversation sont conservés localement. "
                         + "Supprimer ici ne modifie jamais WhatsApp.",
                 13, TEXT_SECONDARY, false);
         add(storageCard, infoText, 16);
@@ -4417,6 +4434,45 @@ public class MainActivity extends Activity {
                         + "Données locales, sans serveur, limitées aux notifications.",
                 12, TEXT_SECONDARY, false), 0);
         add(page, personalCard, 16);
+
+        LinearLayout chatImportCard = new LinearLayout(this);
+        chatImportCard.setOrientation(LinearLayout.VERTICAL);
+        chatImportCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        chatImportCard.setBackground(roundBox(SURFACE_DARK, 16));
+        add(chatImportCard, makeText(
+                "Tes messages WhatsApp aussi", 16,
+                TEXT_PRIMARY, true), 6);
+        add(chatImportCard, makeText(
+                "Un message envoyé directement dans WhatsApp ne "
+                        + "crée pas de notification : WA Companion "
+                        + "ne peut pas le voir tout seul. Pour "
+                        + "retrouver toute une discussion, y "
+                        + "compris tes messages : dans WhatsApp, "
+                        + "ouvre la discussion → ⋮ → Plus → "
+                        + "Exporter la discussion → Sans médias, "
+                        + "puis partage le fichier vers "
+                        + "WA Companion ou importe-le ci-dessous. "
+                        + "Fusion sans doublons, 100 % en local.",
+                13, TEXT_SECONDARY, false), 12);
+        Button chatImportBtn = new Button(this);
+        chatImportBtn.setText("Importer une discussion WhatsApp");
+        chatImportBtn.setTextColor(Color.BLACK);
+        chatImportBtn.setTextSize(14);
+        chatImportBtn.setTypeface(null, Typeface.BOLD);
+        chatImportBtn.setAllCaps(false);
+        chatImportBtn.setBackground(roundBox(accentColor, 12));
+        chatImportBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                importChatTargetContact = null;
+                importChatTargetPackage = null;
+                openChatImportPicker();
+            }
+        });
+        chatImportCard.addView(chatImportBtn,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        add(page, chatImportCard, 16);
 
         LinearLayout updateCard = new LinearLayout(this);
         updateCard.setOrientation(LinearLayout.VERTICAL);
@@ -5002,6 +5058,16 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_IMPORT_CHAT) {
+            if (resultCode == RESULT_OK && data != null
+                    && data.getData() != null) {
+                readChatExportUri(data.getData(), null);
+            } else {
+                importChatTargetContact = null;
+                importChatTargetPackage = null;
+            }
+            return;
+        }
         if (requestCode != REQUEST_IMPORT_FILE
                 || resultCode != RESULT_OK || data == null) {
             return;
@@ -5035,6 +5101,858 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             toast("Import impossible : fichier illisible.");
         }
+    }
+
+
+    // ----------------------------------------------------------
+    // Import d'une discussion exportée depuis WhatsApp (2.2).
+    // Un message envoyé directement dans WhatsApp ne crée pas
+    // de notification : WA Companion ne peut donc pas le voir
+    // en temps réel. L'export WhatsApp (⋮ → Plus → Exporter la
+    // discussion → Sans médias) contient toute la discussion,
+    // y compris les messages de Vioue : on le fusionne ici,
+    // sans doublons, 100 % en local.
+    // ----------------------------------------------------------
+
+    private static class ExportedMessage {
+        String sender = "";
+        String text = "";
+        long time = 0L;
+    }
+
+    private static class ParsedExport {
+        ArrayList<ExportedMessage> messages =
+                new ArrayList<ExportedMessage>();
+        LinkedHashMap<String, Integer> senders =
+                new LinkedHashMap<String, Integer>();
+        int systemIgnored = 0;
+        int mediaKept = 0;
+    }
+
+    private void openChatImportPicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "text/plain", "application/zip",
+                    "application/x-zip-compressed",
+                    "application/octet-stream"});
+            startActivityForResult(intent, REQUEST_IMPORT_CHAT);
+        } catch (Exception e) {
+            toast("Impossible d'ouvrir le choix de fichier.");
+        }
+    }
+
+    // Cible de partage Android : depuis WhatsApp, Exporter la
+    // discussion → Sans médias → WA Companion.
+    private void handleShareIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action)
+                && !Intent.ACTION_SEND_MULTIPLE.equals(action)
+                && !Intent.ACTION_VIEW.equals(action)) {
+            return;
+        }
+        importChatTargetContact = null;
+        importChatTargetPackage = null;
+        String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        Uri stream = null;
+        try {
+            Object extra = intent.getParcelableExtra(
+                    Intent.EXTRA_STREAM);
+            if (extra instanceof Uri) {
+                stream = (Uri) extra;
+            }
+        } catch (Exception ignored) {
+        }
+        if (stream == null && Intent.ACTION_VIEW.equals(action)) {
+            stream = intent.getData();
+        }
+        if (stream == null && intent.getClipData() != null
+                && intent.getClipData().getItemCount() > 0) {
+            stream = intent.getClipData().getItemAt(0).getUri();
+        }
+        if (stream != null) {
+            readChatExportUri(stream, subject);
+            return;
+        }
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text != null && !text.trim().isEmpty()) {
+            String trimmed = text.trim();
+            if (trimmed.startsWith("{")
+                    && trimmed.contains("\"WA Companion\"")) {
+                importLocalMemory(trimmed);
+                return;
+            }
+            startChatImport(trimmed, subject);
+            return;
+        }
+        toast("Rien à importer dans ce partage.");
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private String displayNameForUri(Uri uri) {
+        try {
+            Cursor cursor = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns
+                            .DISPLAY_NAME},
+                    null, null, null);
+            if (cursor != null) {
+                try {
+                    if (cursor.moveToFirst()) {
+                        String name = cursor.getString(0);
+                        if (name != null && !name.trim().isEmpty()) {
+                            return name.trim();
+                        }
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String segment = uri.getLastPathSegment();
+        return segment == null ? "" : segment;
+    }
+
+    // Lit un export .txt ou .zip (entrée .txt du zip, médias
+    // ignorés). Bornes : 25 Mo de fichier, 20 millions de
+    // caractères de texte. Rien ne part en ligne.
+    private void readChatExportUri(final Uri uri,
+                                   final String subjectHint) {
+        toast("Lecture de la discussion...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String error = null;
+                String text = null;
+                String fileName = displayNameForUri(uri);
+                try {
+                    InputStream stream =
+                            getContentResolver().openInputStream(uri);
+                    if (stream == null) {
+                        error = "Fichier illisible.";
+                    } else {
+                        byte[] bytes = readBounded(stream, 25000000);
+                        stream.close();
+                        if (bytes == null) {
+                            error = "Fichier trop gros (25 Mo max).";
+                        } else if (isZip(bytes, fileName)) {
+                            text = extractTextFromZip(bytes);
+                            if (text == null) {
+                                error = "Aucun fichier texte "
+                                        + "dans ce zip.";
+                            }
+                        } else {
+                            text = new String(bytes, "UTF-8");
+                        }
+                    }
+                } catch (Exception e) {
+                    error = "Import impossible : fichier illisible.";
+                }
+                final String finalText = text;
+                final String finalError = error;
+                final String finalName = fileName;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (finalError != null) {
+                            toast(finalError);
+                            return;
+                        }
+                        if (finalText != null
+                                && finalText.trim().startsWith("{")
+                                && finalText.contains(
+                                        "\"WA Companion\"")) {
+                            importLocalMemory(finalText.trim());
+                            return;
+                        }
+                        startChatImport(finalText,
+                                finalName.isEmpty()
+                                        ? subjectHint : finalName);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private byte[] readBounded(InputStream stream, int maxBytes)
+            throws Exception {
+        java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[16384];
+        int read;
+        while ((read = stream.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+            if (out.size() > maxBytes) {
+                return null;
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private boolean isZip(byte[] bytes, String fileName) {
+        if (bytes.length >= 4 && bytes[0] == 'P' && bytes[1] == 'K') {
+            return true;
+        }
+        return fileName != null
+                && fileName.toLowerCase(Locale.ROOT).endsWith(".zip");
+    }
+
+    private String extractTextFromZip(byte[] bytes) {
+        String best = null;
+        try {
+            java.util.zip.ZipInputStream zip =
+                    new java.util.zip.ZipInputStream(
+                            new java.io.ByteArrayInputStream(bytes));
+            java.util.zip.ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName() == null
+                        ? "" : entry.getName().toLowerCase(Locale.ROOT);
+                if (entry.isDirectory() || !name.endsWith(".txt")) {
+                    continue;
+                }
+                byte[] content = readBounded(zip, 20000000);
+                if (content == null) {
+                    continue;
+                }
+                String text = new String(content, "UTF-8");
+                // Le plus gros .txt est la discussion
+                // (_chat.txt) ; les autres sont des annexes.
+                if (best == null || text.length() > best.length()) {
+                    best = text;
+                }
+            }
+            zip.close();
+        } catch (Exception e) {
+            return best;
+        }
+        return best;
+    }
+
+    // Parse l'export, identifie Vioue et la conversation
+    // cible, puis fusionne. Dialogue seulement si nécessaire.
+    private void startChatImport(String text, String fileName) {
+        if (text == null || text.trim().isEmpty()) {
+            toast("Fichier vide, rien à importer.");
+            return;
+        }
+        if (text.length() > 20000000) {
+            toast("Discussion trop grosse pour l'import.");
+            return;
+        }
+        final ParsedExport parsed = parseWhatsAppExport(text);
+        if (parsed.messages.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Format non reconnu")
+                    .setMessage("Ce fichier ne ressemble pas à un "
+                            + "export de discussion WhatsApp.\n\n"
+                            + "Dans WhatsApp : ouvre la discussion "
+                            + "→ ⋮ → Plus → Exporter la discussion "
+                            + "→ Sans médias, puis partage le "
+                            + "fichier vers WA Companion ou "
+                            + "importe-le depuis Paramètres.")
+                    .setPositiveButton("Compris", null)
+                    .show();
+            return;
+        }
+        final String otherFromFile = otherNameFromFileName(fileName);
+        String self = identifySelf(parsed, otherFromFile);
+        if (self == null && parsed.senders.size() > 1) {
+            // Ambigu (groupe ou aucun indice) : on demande,
+            // on ne devine jamais au hasard.
+            final ArrayList<String> names =
+                    new ArrayList<String>(parsed.senders.keySet());
+            String[] labels = new String[names.size() + 1];
+            for (int i = 0; i < names.size(); i++) {
+                labels[i] = names.get(i) + " ("
+                        + parsed.senders.get(names.get(i))
+                        + " messages)";
+            }
+            labels[names.size()] = "Je n'y suis pas";
+            new AlertDialog.Builder(this)
+                    .setTitle("Qui es-tu dans cette discussion ?")
+                    .setItems(labels,
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(
+                                        DialogInterface dialog,
+                                        int which) {
+                                    String chosen = which < names.size()
+                                            ? names.get(which) : "";
+                                    if (!chosen.isEmpty()) {
+                                        getSharedPreferences(PREFS,
+                                                MODE_PRIVATE).edit()
+                                                .putString(
+                                                        WA_EXPORT_SELF_NAME,
+                                                        chosen)
+                                                .apply();
+                                    }
+                                    confirmChatImportTarget(parsed,
+                                            chosen, otherFromFile);
+                                }
+                            })
+                    .setNegativeButton("Annuler", null)
+                    .show();
+            return;
+        }
+        confirmChatImportTarget(parsed, self == null ? "" : self,
+                otherFromFile);
+    }
+
+    // Qui est Vioue parmi les expéditeurs, si on peut le
+    // savoir sans deviner. null = il faut demander.
+    private String identifySelf(ParsedExport parsed,
+                                String otherFromFile) {
+        String remembered = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(WA_EXPORT_SELF_NAME, "");
+        if (remembered != null && !remembered.isEmpty()) {
+            for (String sender : parsed.senders.keySet()) {
+                if (sender.equalsIgnoreCase(remembered)) {
+                    return sender;
+                }
+            }
+        }
+        if (parsed.senders.size() == 2) {
+            String other = null;
+            if (otherFromFile != null) {
+                for (String sender : parsed.senders.keySet()) {
+                    if (sender.equalsIgnoreCase(otherFromFile)) {
+                        other = sender;
+                    }
+                }
+            }
+            if (other == null && importChatTargetContact != null) {
+                for (String sender : parsed.senders.keySet()) {
+                    if (sender.equalsIgnoreCase(
+                            importChatTargetContact)) {
+                        other = sender;
+                    }
+                }
+            }
+            if (other != null) {
+                for (String sender : parsed.senders.keySet()) {
+                    if (!sender.equals(other)) {
+                        return sender;
+                    }
+                }
+            }
+        }
+        if (parsed.senders.size() == 1) {
+            String only = parsed.senders.keySet().iterator().next();
+            if (otherFromFile != null
+                    && !only.equalsIgnoreCase(otherFromFile)) {
+                return only;
+            }
+            if (importChatTargetContact != null
+                    && !only.equalsIgnoreCase(
+                            importChatTargetContact)) {
+                return only;
+            }
+            if (otherFromFile != null
+                    || importChatTargetContact != null) {
+                // Tous les messages viennent de l'autre.
+                return "";
+            }
+        }
+        return null;
+    }
+
+    private String otherNameFromFileName(String fileName) {
+        if (fileName == null) return null;
+        String name = fileName.trim();
+        int slash = Math.max(name.lastIndexOf('/'),
+                name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        String lower = name.toLowerCase(Locale.ROOT);
+        String[] prefixes = new String[]{
+                "discussion whatsapp avec ",
+                "whatsapp chat with ",
+                "chat whatsapp avec ",
+                "discussion avec ",
+                "whatsapp avec "};
+        for (int i = 0; i < prefixes.length; i++) {
+            if (lower.startsWith(prefixes[i])) {
+                String other = name.substring(prefixes[i].length())
+                        .trim();
+                other = stripFileExtension(other);
+                return other.isEmpty() ? null : other;
+            }
+        }
+        return null;
+    }
+
+    private String stripFileExtension(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".zip") || lower.endsWith(".txt")) {
+            return name.substring(0, name.length() - 4).trim();
+        }
+        return name.trim();
+    }
+
+    private void confirmChatImportTarget(final ParsedExport parsed,
+                                         final String self,
+                                         String otherFromFile) {
+        if (importChatTargetContact != null) {
+            mergeChatImport(parsed, self, importChatTargetContact,
+                    importChatTargetPackage == null
+                            ? "com.whatsapp"
+                            : importChatTargetPackage);
+            importChatTargetContact = null;
+            importChatTargetPackage = null;
+            return;
+        }
+        String proposed = otherFromFile;
+        if (proposed == null && parsed.senders.size() == 2
+                && !self.isEmpty()) {
+            for (String sender : parsed.senders.keySet()) {
+                if (!sender.equals(self)) {
+                    proposed = sender;
+                }
+            }
+        }
+        if (proposed == null && parsed.senders.size() == 1
+                && self.isEmpty()) {
+            proposed = parsed.senders.keySet().iterator().next();
+        }
+        if (proposed == null) {
+            proposed = parsed.senders.size() > 2
+                    ? "Groupe WhatsApp" : "";
+        }
+        final EditText input = new EditText(this);
+        input.setText(proposed);
+        input.setSelection(input.getText().length());
+        input.setSingleLine(true);
+        input.setHint("Nom de la conversation dans WA Companion");
+        new AlertDialog.Builder(this)
+                .setTitle("Importer cette discussion ?")
+                .setMessage(parsed.messages.size()
+                        + " messages trouvés"
+                        + (self.isEmpty() ? ""
+                                : ", dont les tiens (« " + self
+                                        + " »)")
+                        + ". Ils seront fusionnés sans doublons "
+                        + "dans la conversation ci-dessous. "
+                        + "WhatsApp ne sera pas modifié.")
+                .setView(input)
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Importer",
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(
+                                    DialogInterface dialog,
+                                    int which) {
+                                String contact = input.getText()
+                                        .toString().trim();
+                                if (contact.isEmpty()) {
+                                    toast("Donne un nom à la "
+                                            + "conversation.");
+                                    return;
+                                }
+                                mergeChatImport(parsed, self, contact,
+                                        "com.whatsapp");
+                            }
+                        })
+                .show();
+    }
+
+    private void mergeChatImport(ParsedExport parsed, String self,
+                                 String contact, String packageName) {
+        ArrayList<NotificationItem> items = loadNotifications();
+        String convKey = packageName + "|"
+                + contact.trim().toLowerCase(Locale.ROOT);
+
+        java.util.HashSet<String> existingKeys =
+                new java.util.HashSet<String>();
+        ArrayList<String> existingSignatures =
+                new ArrayList<String>();
+        ArrayList<Long> existingTimes = new ArrayList<Long>();
+        for (int i = 0; i < items.size(); i++) {
+            NotificationItem item = items.get(i);
+            existingKeys.add(item.key);
+            if (conversationKey(item).equals(convKey)) {
+                existingSignatures.add(importSignature(item, contact));
+                existingTimes.add(Long.valueOf(item.time));
+            }
+        }
+        boolean[] consumed = new boolean[existingSignatures.size()];
+
+        // Occurrences identiques dans l'export (même minute,
+        // même texte) : la clé déterministe les distingue, et
+        // un réimport du même fichier retombe sur les mêmes.
+        java.util.HashMap<String, Integer> occurrences =
+                new java.util.HashMap<String, Integer>();
+        int imported = 0;
+        int duplicates = 0;
+        long latestImported = 0L;
+        for (int i = 0; i < parsed.messages.size(); i++) {
+            ExportedMessage message = parsed.messages.get(i);
+            boolean own = !self.isEmpty()
+                    && message.sender.equalsIgnoreCase(self);
+            String senderNorm = own
+                    ? "moi"
+                    : normalizeForSearch(message.sender);
+            String signature = senderNorm + "|"
+                    + normalizeForSearch(message.text);
+            String occurrenceBase = convKey + "|" + signature
+                    + "|" + message.time;
+            Integer seen = occurrences.get(occurrenceBase);
+            int occurrence = seen == null ? 0 : seen.intValue();
+            occurrences.put(occurrenceBase,
+                    Integer.valueOf(occurrence + 1));
+            String key = "import-" + stableHashHex(occurrenceBase
+                    + "|" + occurrence);
+            if (existingKeys.contains(key)) {
+                duplicates++;
+                continue;
+            }
+            boolean duplicate = false;
+            for (int j = 0; j < existingSignatures.size(); j++) {
+                if (consumed[j]) continue;
+                if (signature.equals(existingSignatures.get(j))
+                        && Math.abs(existingTimes.get(j).longValue()
+                                - message.time) <= 120000L) {
+                    consumed[j] = true;
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                duplicates++;
+                continue;
+            }
+            NotificationItem item = new NotificationItem();
+            item.key = key;
+            item.contact = contact;
+            item.time = message.time;
+            item.packageName = packageName;
+            if (own) {
+                item.message = "Moi : " + message.text;
+            } else if (!message.sender.equalsIgnoreCase(contact)) {
+                item.message = message.sender + " : " + message.text;
+            } else {
+                item.message = message.text;
+            }
+            items.add(item);
+            existingKeys.add(key);
+            imported++;
+            if (message.time > latestImported) {
+                latestImported = message.time;
+            }
+        }
+
+        Collections.sort(items, new Comparator<NotificationItem>() {
+            @Override
+            public int compare(NotificationItem left,
+                               NotificationItem right) {
+                if (left.time == right.time) return 0;
+                return left.time > right.time ? -1 : 1;
+            }
+        });
+        int trimmed = 0;
+        while (items.size() > MAX_HISTORY_ITEMS) {
+            items.remove(items.size() - 1);
+            trimmed++;
+        }
+        saveNotifications(items);
+
+        // L'historique importé n'est pas « à répondre ».
+        if (latestImported > 0) {
+            Conversation conversation = new Conversation();
+            conversation.key = convKey;
+            conversation.contact = contact;
+            conversation.packageName = packageName;
+            long readTime = stateLong(conversation, "readTime", 0L);
+            if (latestImported > readTime) {
+                updateState(conversation, "readTime",
+                        latestImported);
+            }
+            updateState(conversation, "manualTodo", false);
+        }
+        saveAutoBackup();
+        lastRenderedSnapshot = "";
+        refreshIfChanged();
+
+        StringBuilder result = new StringBuilder();
+        result.append(imported).append(" message")
+                .append(imported > 1 ? "s importés" : " importé")
+                .append(" dans « ").append(contact).append(" »");
+        if (duplicates > 0) {
+            result.append("\n").append(duplicates)
+                    .append(" doublon")
+                    .append(duplicates > 1 ? "s ignorés"
+                            : " ignoré");
+        }
+        if (parsed.systemIgnored > 0) {
+            result.append("\n").append(parsed.systemIgnored)
+                    .append(" message")
+                    .append(parsed.systemIgnored > 1
+                            ? "s système ignorés"
+                            : " système ignoré");
+        }
+        if (trimmed > 0) {
+            result.append("\nMémoire pleine (")
+                    .append(MAX_HISTORY_ITEMS)
+                    .append(" éléments) : les plus anciens "
+                            + "ont été retirés.");
+        }
+        result.append("\n\nTes messages envoyés dans WhatsApp "
+                + "apparaissent après cet import. En temps réel, "
+                + "WA Companion voit les notifications et les "
+                + "réponses envoyées depuis l'app.");
+        new AlertDialog.Builder(this)
+                .setTitle("Discussion importée")
+                .setMessage(result.toString())
+                .setPositiveButton("Voir", null)
+                .show();
+    }
+
+    // Signature d'un élément stocké, comparable à celle d'un
+    // message d'export : expéditeur normalisé + texte nu.
+    private String importSignature(NotificationItem item,
+                                   String contact) {
+        String message = item.message == null
+                ? "" : item.message.trim();
+        if (isOwn(item)) {
+            String text = message.startsWith("Moi : ")
+                    ? message.substring("Moi : ".length()) : message;
+            return "moi|" + normalizeForSearch(text);
+        }
+        int colon = message.indexOf(" : ");
+        if (colon > 0 && colon <= 80
+                && message.indexOf('\n') < 0) {
+            String sender = message.substring(0, colon).trim();
+            if (!sender.equalsIgnoreCase(contact)) {
+                return normalizeForSearch(sender) + "|"
+                        + normalizeForSearch(
+                                message.substring(colon + 3));
+            }
+        }
+        return normalizeForSearch(contact) + "|"
+                + normalizeForSearch(message);
+    }
+
+    private String stableHashHex(String value) {
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-1");
+            byte[] bytes = digest.digest(value.getBytes("UTF-8"));
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < bytes.length && i < 10; i++) {
+                hex.append(String.format(Locale.ROOT, "%02x",
+                        Byte.valueOf(bytes[i])));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return String.valueOf(Math.abs(value.hashCode()));
+        }
+    }
+
+    // Formats d'export WhatsApp courants :
+    // « 12/05/2024, 14:32 - Nom : message »
+    // « [12/05/2024, 14:32:05] Nom : message »
+    // dates à 2 ou 4 chiffres, « à », 12h/24h.
+    private static final java.util.regex.Pattern EXPORT_BRACKET =
+            java.util.regex.Pattern.compile(
+                    "^\\[(\\d{1,2})[/.\\-](\\d{1,2})[/.\\-]"
+                            + "(\\d{2,4}),?\\s+(?:à\\s+)?"
+                            + "(\\d{1,2}):(\\d{2})(?::(\\d{2}))?"
+                            + "\\s*([AaPp]\\.?[Mm]\\.?)?\\]\\s*(.*)$");
+    private static final java.util.regex.Pattern EXPORT_DASH =
+            java.util.regex.Pattern.compile(
+                    "^(\\d{1,2})[/.\\-](\\d{1,2})[/.\\-]"
+                            + "(\\d{2,4}),?\\s+(?:à\\s+)?"
+                            + "(\\d{1,2}):(\\d{2})(?::(\\d{2}))?"
+                            + "\\s*([AaPp]\\.?[Mm]\\.?)?\\s+-\\s+(.*)$");
+
+    private ParsedExport parseWhatsAppExport(String text) {
+        ParsedExport parsed = new ParsedExport();
+        String clean = text.replace("\uFEFF", "")
+                .replace("\u200E", "").replace("\u200F", "");
+        String[] lines = clean.split("\r\n|\r|\n", -1);
+        ExportedMessage current = null;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            java.util.regex.Matcher matcher =
+                    EXPORT_BRACKET.matcher(line);
+            if (!matcher.matches()) {
+                matcher = EXPORT_DASH.matcher(line);
+            }
+            if (!matcher.matches()) {
+                if (current != null) {
+                    current.text = current.text + "\n" + line;
+                }
+                continue;
+            }
+            long time = exportTime(matcher);
+            String rest = matcher.group(8) == null
+                    ? "" : matcher.group(8).trim();
+            String[] parts = exportSenderParts(rest);
+            if (time <= 0 || parts == null) {
+                // Message système (chiffrement, création du
+                // groupe, etc.) : ignoré proprement, et ses
+                // lignes suivantes ne collent pas au précédent.
+                parsed.systemIgnored++;
+                current = null;
+                continue;
+            }
+            current = new ExportedMessage();
+            current.sender = parts[0];
+            current.time = time;
+            String body = parts[1].trim();
+            String media = mediaLabel(body);
+            if (media != null) {
+                body = media;
+                parsed.mediaKept++;
+            }
+            current.text = body;
+            parsed.messages.add(current);
+            Integer count = parsed.senders.get(current.sender);
+            parsed.senders.put(current.sender, Integer.valueOf(
+                    count == null ? 1 : count.intValue() + 1));
+        }
+        for (int i = 0; i < parsed.messages.size(); i++) {
+            ExportedMessage message = parsed.messages.get(i);
+            message.text = message.text.trim();
+        }
+        return parsed;
+    }
+
+    private long exportTime(java.util.regex.Matcher matcher) {
+        try {
+            int first = Integer.parseInt(matcher.group(1));
+            int second = Integer.parseInt(matcher.group(2));
+            int year = Integer.parseInt(matcher.group(3));
+            int hour = Integer.parseInt(matcher.group(4));
+            int minute = Integer.parseInt(matcher.group(5));
+            int secondOfMinute = matcher.group(6) == null
+                    ? 0 : Integer.parseInt(matcher.group(6));
+            String ampm = matcher.group(7);
+            int day;
+            int month;
+            if (first > 12 && second <= 12) {
+                day = first;
+                month = second;
+            } else if (second > 12 && first <= 12) {
+                // Format américain mois/jour.
+                month = first;
+                day = second;
+            } else {
+                // Format français jour/mois.
+                day = first;
+                month = second;
+            }
+            if (year < 100) year += 2000;
+            if (ampm != null) {
+                String lower = ampm.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("p") && hour < 12) {
+                    hour += 12;
+                } else if (lower.startsWith("a") && hour == 12) {
+                    hour = 0;
+                }
+            }
+            if (month < 1 || month > 12 || day < 1 || day > 31
+                    || hour > 23 || minute > 59
+                    || secondOfMinute > 59) {
+                return 0L;
+            }
+            Calendar calendar = Calendar.getInstance();
+            calendar.set(Calendar.YEAR, year);
+            calendar.set(Calendar.MONTH, month - 1);
+            calendar.set(Calendar.DAY_OF_MONTH, day);
+            calendar.set(Calendar.HOUR_OF_DAY, hour);
+            calendar.set(Calendar.MINUTE, minute);
+            calendar.set(Calendar.SECOND, secondOfMinute);
+            calendar.set(Calendar.MILLISECOND, 0);
+            return calendar.getTimeInMillis();
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    // « Nom : message » -> {Nom, message}. null si c'est un
+    // message système sans expéditeur.
+    private String[] exportSenderParts(String rest) {
+        if (rest == null || rest.isEmpty()) return null;
+        String lower = rest.toLowerCase(Locale.ROOT);
+        String[] systemPrefixes = new String[]{
+                "les messages", "messages are end-to-end",
+                "les appels", "vous avez créé", "vous avez cree",
+                "you created", "vous avez rejoint",
+                "vous avez été ajouté", "vous avez ete ajoute",
+                "vous avez quitté", "vous avez quitte",
+                "le code de sécurité", "le code de securite",
+                "your security code", "les messages éphémères",
+                "les messages ephemeres", "disappearing messages"};
+        for (int i = 0; i < systemPrefixes.length; i++) {
+            if (lower.startsWith(systemPrefixes[i])) {
+                return null;
+            }
+        }
+        int colon = rest.indexOf(" : ");
+        int separatorLength = 3;
+        if (colon < 0) {
+            colon = rest.indexOf(": ");
+            separatorLength = 2;
+        }
+        if (colon <= 0 || colon > 80) return null;
+        String sender = rest.substring(0, colon).trim();
+        String body = rest.substring(colon + separatorLength);
+        if (sender.isEmpty()) return null;
+        return new String[]{sender, body};
+    }
+
+    // Médias omis dans l'export sans médias : libellé lisible.
+    private String mediaLabel(String body) {
+        String lower = body.trim().toLowerCase(Locale.ROOT);
+        if (lower.equals("<médias omis>")
+                || lower.equals("<medias omis>")
+                || lower.equals("<media omitted>")
+                || lower.equals("<média omis>")) {
+            return "🖼 Média";
+        }
+        if (lower.contains("image omise")
+                || lower.contains("image omitted")) {
+            return "📷 Photo";
+        }
+        if (lower.contains("vidéo omise")
+                || lower.contains("video omise")
+                || lower.contains("video omitted")) {
+            return "🎥 Vidéo";
+        }
+        if (lower.contains("audio omis")
+                || lower.contains("audio omitted")
+                || lower.contains("message vocal omis")) {
+            return "🎵 Audio";
+        }
+        if (lower.contains("document omis")
+                || lower.contains("document omitted")) {
+            return "📄 Document";
+        }
+        if (lower.contains("sticker omis")
+                || lower.contains("sticker omitted")) {
+            return "😀 Sticker";
+        }
+        if (lower.contains("gif omis")
+                || lower.contains("gif omitted")) {
+            return "🎞 GIF";
+        }
+        if (lower.equals("ce message a été supprimé")
+                || lower.equals("ce message a ete supprime")
+                || lower.equals("vous avez supprimé ce message")
+                || lower.equals("vous avez supprime ce message")
+                || lower.equals("this message was deleted")
+                || lower.equals("you deleted this message")) {
+            return "🗑 Message supprimé";
+        }
+        return null;
     }
 
     private void switchTab(int tab) {
@@ -5920,6 +6838,7 @@ public class MainActivity extends Activity {
                 conversation.archived ? "Désarchiver" : "Archiver localement",
                 conversation.todo ? "Marquer comme lu" : "Marquer à répondre",
                 "Renommer localement",
+                "Importer l'export WhatsApp ici",
                 "Supprimer la conversation locale"
         };
         new AlertDialog.Builder(this)
@@ -5942,6 +6861,12 @@ public class MainActivity extends Activity {
                         } else if (which == 3) {
                             renameConversation(conversation);
                         } else if (which == 4) {
+                            importChatTargetContact =
+                                    conversation.contact;
+                            importChatTargetPackage =
+                                    conversation.packageName;
+                            openChatImportPicker();
+                        } else if (which == 5) {
                             confirmDeleteConversation(conversation);
                         }
                     }
@@ -6420,7 +7345,7 @@ public class MainActivity extends Activity {
         reply.packageName = original.packageName;
 
         items.add(0, reply);
-        while (items.size() > 500) {
+        while (items.size() > MAX_HISTORY_ITEMS) {
             items.remove(items.size() - 1);
         }
         saveNotifications(items);

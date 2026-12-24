@@ -6,6 +6,7 @@ import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
@@ -15,6 +16,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -34,7 +37,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
     // Elle mémorise les notifications supprimées localement pour éviter
     // qu'une synchronisation les réenregistre tant qu'elles sont actives.
     private static final String DELETED = "deleted_notifications";
-    private static final int MAX_NOTIFICATIONS = 500;
+    private static final int MAX_NOTIFICATIONS = 2000;
     private static final int MAX_DELETED = 200;
     private static final long DELETED_RETENTION_MS = 7L * 24L * 60L * 60L * 1000L;
 
@@ -390,6 +393,17 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         }
     }
 
+    // Un message individuel extrait d'une notification, avant
+    // stockage. Une notification cumulative WhatsApp contient
+    // souvent plusieurs messages : chacun devient un élément
+    // daté de l'historique, au lieu d'une grosse bulle.
+    private static class ExtractedMessage {
+        String sender = "";
+        String text = "";
+        long time = 0L;
+        boolean own = false;
+    }
+
     private void saveNotification(StatusBarNotification sbn) {
         if (sbn == null) return;
         String packageName = sbn.getPackageName();
@@ -400,19 +414,20 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         Notification notification = sbn.getNotification();
         if (notification == null || notification.extras == null) return;
 
+        Bundle extras = notification.extras;
+        String notificationKey = sbn.getKey();
+        if (notificationKey == null) notificationKey = "";
+
+        List<ExtractedMessage> extracted =
+                extractMessages(notification, sbn.getPostTime());
+
+        String contact = resolveContact(extras, extracted);
+
         // Canal de réponse mis en cache immédiatement, avant tout
         // filtre de contenu, dès qu'un contact est exploitable.
-        {
-            Bundle earlyExtras = notification.extras;
-            CharSequence earlyTitle = earlyExtras.getCharSequence(
-                    Notification.EXTRA_CONVERSATION_TITLE);
-            if (earlyTitle == null) {
-                earlyTitle = earlyExtras.getCharSequence(
-                        Notification.EXTRA_TITLE);
-            }
-            String earlyContact = cleanContact(firstNonEmpty(
-                    earlyTitle, null, "WhatsApp"));
-            cacheReplyAction(sbn.getKey(), packageName, earlyContact,
+        // Jamais sous « Vous » : ce n'est pas une conversation.
+        if (!isSelfLabel(contact)) {
+            cacheReplyAction(notificationKey, packageName, contact,
                     notification);
         }
 
@@ -423,48 +438,78 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         if (Notification.CATEGORY_CALL.equals(notification.category)) return;
         if (Notification.CATEGORY_SERVICE.equals(notification.category)) return;
         if (Notification.CATEGORY_PROGRESS.equals(notification.category)) return;
-
-        Bundle extras = notification.extras;
         if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) return;
 
-        String notificationKey = sbn.getKey();
-        if (notificationKey == null) notificationKey = "";
-
-        CharSequence conversationTitle =
-                extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
-        CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
-        String contact = cleanContact(firstNonEmpty(conversationTitle, title, "WhatsApp"));
-
-        String message = extractMessage(extras, contact).trim();
-        if (message.isEmpty()) {
+        if (extracted.isEmpty()) {
             if (extras.containsKey(Notification.EXTRA_PICTURE)) {
-                message = "📷 Photo";
+                ExtractedMessage photo = new ExtractedMessage();
+                photo.text = "📷 Photo";
+                photo.time = sbn.getPostTime();
+                extracted.add(photo);
             } else {
                 return;
             }
         }
-
-        if (isTechnicalMessage(contact, message)) return;
-
-        JSONObject item = new JSONObject();
-        try {
-            item.put("key", notificationKey);
-            item.put("contact", contact);
-            item.put("message", message);
-            item.put("time", sbn.getPostTime());
-            item.put("package", packageName);
-        } catch (JSONException e) {
+        if (isSelfLabel(contact)) {
+            // Impossible de savoir à quelle conversation ces
+            // messages appartiennent : on ne crée pas de fausse
+            // conversation « Vous ».
             return;
         }
 
+        // Éléments à stocker, format inchangé :
+        // key/contact/message/time/package.
+        List<JSONObject> newItems = new ArrayList<JSONObject>();
+        List<String> newSignatures = new ArrayList<String>();
+        for (int i = 0; i < extracted.size(); i++) {
+            ExtractedMessage message = extracted.get(i);
+            String text = message.text == null
+                    ? "" : message.text.trim();
+            if (text.isEmpty()) continue;
+            if (isTechnicalMessage(contact, text)) continue;
+            String stored;
+            if (message.own) {
+                stored = "Moi : " + text;
+            } else if (!message.sender.isEmpty()
+                    && !message.sender.equalsIgnoreCase(contact)) {
+                stored = message.sender + " : " + text;
+            } else {
+                stored = text;
+            }
+            long time = message.time > 0
+                    ? message.time : sbn.getPostTime();
+            String senderNorm = message.own
+                    ? "moi"
+                    : normalizeKeyPart(message.sender.isEmpty()
+                            ? contact : message.sender);
+            String key = "msg-" + stableHash(packageName + "|"
+                    + normalizeKeyPart(contact) + "|" + senderNorm
+                    + "|" + time + "|" + normalizeKeyPart(text));
+            JSONObject item = new JSONObject();
+            try {
+                item.put("key", key);
+                item.put("contact", contact);
+                item.put("message", stored);
+                item.put("time", time);
+                item.put("package", packageName);
+            } catch (JSONException e) {
+                continue;
+            }
+            newItems.add(item);
+            newSignatures.add(signature(packageName, contact,
+                    senderNorm, text));
+        }
+        if (newItems.isEmpty()) return;
+
         synchronized (HISTORY_LOCK) {
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            JSONObject deleted = readDeleted(prefs);
 
             if (!notificationKey.isEmpty()) {
-                JSONObject deleted = readDeleted(prefs);
                 long deletedTime = deleted.optLong(notificationKey, -1L);
                 if (deletedTime >= 0 && sbn.getPostTime() <= deletedTime) {
-                    // Supprimée localement et toujours active : ne pas la réenregistrer.
+                    // Supprimée localement et toujours active :
+                    // ne pas la réenregistrer.
                     synchronized (ACTIVE_REPLIES) {
                         ACTIVE_REPLIES.remove(notificationKey);
                     }
@@ -485,35 +530,84 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                 oldHistory = new JSONArray();
             }
 
-            List<JSONObject> items = new ArrayList<JSONObject>();
-            items.add(item);
+            // Signatures des éléments déjà stockés, pour ne pas
+            // dupliquer : réponse locale déjà présente dans la
+            // notification, message importé, ou même message revu
+            // à chaque mise à jour de la notification cumulative.
+            List<JSONObject> keptOld = new ArrayList<JSONObject>();
+            List<String> keptSignatures = new ArrayList<String>();
+            List<Long> keptTimes = new ArrayList<Long>();
+            java.util.HashSet<String> keptKeys =
+                    new java.util.HashSet<String>();
             for (int i = 0; i < oldHistory.length(); i++) {
                 JSONObject oldItem = oldHistory.optJSONObject(i);
                 if (oldItem == null) continue;
                 String oldKey = oldItem.optString("key", "");
+                String oldContact = oldItem.optString("contact", "");
                 String oldMessage = oldItem.optString("message", "");
                 long oldTime = oldItem.optLong("time", 0L);
-                boolean localReplyAlreadyInNotification =
-                        oldKey.startsWith("reply-")
-                                && message.contains(oldMessage);
-                if (localReplyAlreadyInNotification) {
-                    continue;
-                }
-                if (notificationKey.isEmpty()
-                        || !notificationKey.equals(oldKey)) {
-                    items.add(oldItem);
-                } else if (!message.equals(oldMessage)
-                        && !message.contains(oldMessage)) {
-                    // WhatsApp réutilise souvent la même clé de
-                    // notification pour un nouveau message. On garde
-                    // l'ancien comme historique au lieu de l'écraser.
+                String oldPackage = oldItem.optString(
+                        "package", "com.whatsapp");
+
+                // Ancienne grosse bulle cumulative portant la clé
+                // de cette notification : si son contenu est
+                // couvert par les messages éclatés, elle est
+                // remplacée par eux. Sinon on la garde renommée,
+                // comme avant, pour ne rien perdre.
+                if (!notificationKey.isEmpty()
+                        && notificationKey.equals(oldKey)) {
+                    if (coveredByNew(oldMessage, newItems)) {
+                        continue;
+                    }
                     try {
                         oldItem.put("key", oldKey + "#" + oldTime);
+                        oldKey = oldKey + "#" + oldTime;
                     } catch (JSONException ignored) {
                     }
-                    items.add(oldItem);
+                }
+                keptOld.add(oldItem);
+                keptKeys.add(oldKey);
+                keptSignatures.add(storedSignature(oldPackage,
+                        oldContact, oldMessage));
+                keptTimes.add(Long.valueOf(oldTime));
+            }
+
+            List<JSONObject> items = new ArrayList<JSONObject>();
+            boolean[] oldConsumed = new boolean[keptOld.size()];
+            for (int i = 0; i < newItems.size(); i++) {
+                JSONObject item = newItems.get(i);
+                String key = item.optString("key", "");
+                long time = item.optLong("time", 0L);
+                // Supprimé localement un par un : ne pas le
+                // réenregistrer tant que la notification vit.
+                if (deleted.has(key)
+                        && time <= deleted.optLong(key, 0L)) {
+                    continue;
+                }
+                if (keptKeys.contains(key)) {
+                    continue;
+                }
+                // Même expéditeur, même texte, temps proche :
+                // déjà connu (réponse locale, import, ancienne
+                // bulle). Chaque élément stocké ne couvre qu'un
+                // seul doublon, pour garder les vrais répétés.
+                boolean duplicate = false;
+                for (int j = 0; j < keptOld.size(); j++) {
+                    if (oldConsumed[j]) continue;
+                    if (newSignatures.get(i).equals(
+                            keptSignatures.get(j))
+                            && Math.abs(keptTimes.get(j).longValue()
+                                    - time) <= 120000L) {
+                        oldConsumed[j] = true;
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    items.add(item);
                 }
             }
+            items.addAll(keptOld);
 
             Collections.sort(items, new Comparator<JSONObject>() {
                 @Override
@@ -531,60 +625,413 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             }
             prefs.edit().putString(HISTORY, newHistory.toString()).apply();
         }
-
-        // Le canal de réponse a déjà été mis en cache en tête de
-        // saveNotification, avant les filtres.
     }
 
-    private String extractMessage(Bundle extras, String contact) {
-        StringBuilder result = new StringBuilder();
-        Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+    // Le vrai contact/groupe : titre de conversation, sinon
+    // titre, sinon expéditeur entrant des messages. « Vous » /
+    // « You » n'est jamais un contact.
+    private String resolveContact(Bundle extras,
+                                  List<ExtractedMessage> extracted) {
+        CharSequence conversationTitle =
+                extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+        CharSequence title =
+                extras.getCharSequence(Notification.EXTRA_TITLE);
+        String contact = cleanContact(firstNonEmpty(
+                conversationTitle, title, "WhatsApp"));
+        if (!isSelfLabel(contact)) {
+            return contact;
+        }
+        String onlySender = null;
+        for (int i = 0; i < extracted.size(); i++) {
+            ExtractedMessage message = extracted.get(i);
+            if (!message.own && !message.sender.isEmpty()
+                    && !isSelfLabel(message.sender)) {
+                if (onlySender == null) {
+                    onlySender = message.sender;
+                } else if (!onlySender.equalsIgnoreCase(
+                        message.sender)) {
+                    return "Groupe WhatsApp";
+                }
+            }
+        }
+        return onlySender == null ? contact : onlySender;
+    }
 
-        if (messages != null) {
-            for (int i = 0; i < messages.length; i++) {
-                Parcelable parcelable = messages[i];
-                if (!(parcelable instanceof Bundle)) continue;
-                Bundle messageBundle = (Bundle) parcelable;
-                CharSequence sender = messageBundle.getCharSequence("sender");
-                CharSequence text = messageBundle.getCharSequence("text");
+    private boolean isSelfLabel(String name) {
+        if (name == null) return false;
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        return lower.equals("vous") || lower.equals("you")
+                || lower.equals("moi");
+    }
 
-                if (text != null && text.toString().trim().length() > 0) {
-                    if (result.length() > 0) result.append("\n");
-                    String senderText = sender == null ? "" : sender.toString().trim();
-                    if (senderText.isEmpty()) {
-                        // Dans MessagingStyle, un expéditeur vide
-                        // correspond à un message envoyé par l'utilisateur.
-                        result.append("Moi : ");
-                    } else if (!senderText.equalsIgnoreCase(contact)) {
-                        result.append(senderText).append(" : ");
+    private String normalizeKeyPart(String value) {
+        if (value == null) return "";
+        return value.trim().toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ");
+    }
+
+    private String signature(String packageName, String contact,
+                             String senderNorm, String text) {
+        return packageName + "|" + normalizeKeyPart(contact)
+                + "|" + senderNorm + "|" + normalizeKeyPart(text);
+    }
+
+    // Signature d'un élément déjà stocké, dans le même format
+    // que signature() : on retire les préfixes « Moi : » et
+    // « Expéditeur : » du texte stocké.
+    private String storedSignature(String packageName, String contact,
+                                   String storedMessage) {
+        String message = storedMessage == null
+                ? "" : storedMessage.trim();
+        if (message.startsWith("Moi : ")) {
+            return signature(packageName, contact, "moi",
+                    message.substring("Moi : ".length()));
+        }
+        int colon = message.indexOf(" : ");
+        if (colon > 0 && colon <= 80) {
+            String sender = message.substring(0, colon).trim();
+            if (!sender.equalsIgnoreCase(contact)
+                    && sender.indexOf('\n') < 0) {
+                return signature(packageName, contact,
+                        normalizeKeyPart(sender),
+                        message.substring(colon + 3));
+            }
+        }
+        return signature(packageName, contact,
+                normalizeKeyPart(contact), message);
+    }
+
+    // L'ancienne bulle cumulative est-elle entièrement contenue
+    // dans les nouveaux messages éclatés ?
+    private boolean coveredByNew(String oldMessage,
+                                 List<JSONObject> newItems) {
+        if (oldMessage == null || oldMessage.trim().isEmpty()) {
+            return true;
+        }
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < newItems.size(); i++) {
+            joined.append('\n').append(
+                    newItems.get(i).optString("message", ""));
+        }
+        String haystack = normalizeKeyPart(joined.toString());
+        String[] lines = oldMessage.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = normalizeKeyPart(lines[i]);
+            if (!line.isEmpty() && haystack.indexOf(line) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private String stableHash(String value) {
+        try {
+            MessageDigest digest =
+                    MessageDigest.getInstance("SHA-1");
+            byte[] bytes = digest.digest(
+                    value.getBytes("UTF-8"));
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < bytes.length && i < 10; i++) {
+                hex.append(String.format(Locale.ROOT,
+                        "%02x", Byte.valueOf(bytes[i])));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return String.valueOf(Math.abs(value.hashCode()));
+        }
+    }
+
+    // Extraction des messages individuels. Voie principale :
+    // MessagingStyle, qui donne chaque message avec son heure
+    // et son expéditeur (Person). Repli : les extras bruts.
+    private List<ExtractedMessage> extractMessages(
+            Notification notification, long postTime) {
+        List<ExtractedMessage> result =
+                new ArrayList<ExtractedMessage>();
+        try {
+            Notification.MessagingStyle style =
+                    Notification.MessagingStyle
+                            .extractMessagingStyleFromNotification(
+                                    notification);
+            if (style != null && style.getMessages() != null
+                    && !style.getMessages().isEmpty()) {
+                Object user = messagingUser(style, notification);
+                List<Notification.MessagingStyle.Message> messages =
+                        style.getMessages();
+                for (int i = 0; i < messages.size(); i++) {
+                    Notification.MessagingStyle.Message message =
+                            messages.get(i);
+                    if (message == null || message.getText() == null) {
+                        continue;
                     }
-                    result.append(text.toString().trim());
+                    String text = message.getText().toString().trim();
+                    if (text.isEmpty()) continue;
+                    ExtractedMessage extracted = new ExtractedMessage();
+                    extracted.text = text;
+                    extracted.time = message.getTimestamp() > 0
+                            ? message.getTimestamp() : postTime;
+                    Object senderPerson = senderPerson(message);
+                    CharSequence sender = message.getSender();
+                    String senderName = sender == null
+                            ? "" : sender.toString().trim();
+                    if (senderName.isEmpty()) {
+                        senderName = personName(senderPerson);
+                    }
+                    extracted.sender = senderName;
+                    extracted.own = isOwnMessage(senderPerson, user,
+                            senderName);
+                    result.add(extracted);
                 }
+                if (!result.isEmpty()) {
+                    return result;
+                }
+            }
+        } catch (Exception e) {
+            // Repli sur les extras bruts ci-dessous.
+        }
+        return extractFromExtras(notification.extras, postTime);
+    }
+
+    // L'utilisateur du MessagingStyle (Vioue), via réflexion :
+    // Person et getUser n'existent qu'à partir d'Android 9
+    // (API 28) et l'app vise aussi Android 8.
+    private Object messagingUser(Notification.MessagingStyle style,
+                                 Notification notification) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                Method getUser = style.getClass()
+                        .getMethod("getUser");
+                Object user = getUser.invoke(style);
+                if (user != null) return user;
+            } catch (Exception ignored) {
+            }
+            try {
+                Object person = notification.extras
+                        .getParcelable("android.messagingUser");
+                if (person != null) return person;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private Object senderPerson(
+            Notification.MessagingStyle.Message message) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                Method getSenderPerson = message.getClass()
+                        .getMethod("getSenderPerson");
+                return getSenderPerson.invoke(message);
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private String personName(Object person) {
+        if (person == null) return "";
+        try {
+            Method getName = person.getClass().getMethod("getName");
+            Object name = getName.invoke(person);
+            return name == null ? "" : name.toString().trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String personKey(Object person) {
+        if (person == null) return "";
+        try {
+            Method getKey = person.getClass().getMethod("getKey");
+            Object key = getKey.invoke(person);
+            return key == null ? "" : key.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // Message de Vioue ? D'abord la comparaison Person avec
+    // l'utilisateur du style (fiable), puis le libellé
+    // « Vous »/« You », et seulement en dernier recours
+    // l'expéditeur vide des anciennes notifications. Si un
+    // Person différent de l'utilisateur est présent, le
+    // message est reçu, même sans nom affichable : on
+    // n'étiquette plus des messages reçus « Moi ».
+    private boolean isOwnMessage(Object senderPerson, Object user,
+                                 String senderName) {
+        if (senderPerson != null && user != null) {
+            String senderKey = personKey(senderPerson);
+            String userKey = personKey(user);
+            if (!senderKey.isEmpty() && !userKey.isEmpty()) {
+                return senderKey.equals(userKey);
+            }
+            String userName = personName(user);
+            if (!userName.isEmpty() && !senderName.isEmpty()) {
+                return userName.equalsIgnoreCase(senderName);
+            }
+            return senderPerson.equals(user);
+        }
+        if (isSelfLabel(senderName)) {
+            return true;
+        }
+        if (senderPerson != null) {
+            // Expéditeur identifié mais pas d'utilisateur de
+            // référence : reçu, sauf libellé « Vous » ci-dessus.
+            return false;
+        }
+        return senderName.isEmpty();
+    }
+
+    // Repli sans MessagingStyle : EXTRA_MESSAGES brut, puis
+    // texte long / lignes / texte simple, en éclatant les
+    // lignes « Expéditeur : message » et « Vous : message ».
+    private List<ExtractedMessage> extractFromExtras(
+            Bundle extras, long postTime) {
+        List<ExtractedMessage> result =
+                new ArrayList<ExtractedMessage>();
+        Parcelable[] messages =
+                extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages != null) {
+            Object user = null;
+            if (Build.VERSION.SDK_INT >= 28) {
+                try {
+                    user = extras.getParcelable(
+                            "android.messagingUser");
+                } catch (Exception ignored) {
+                }
+            }
+            for (int i = 0; i < messages.length; i++) {
+                if (!(messages[i] instanceof Bundle)) continue;
+                Bundle bundle = (Bundle) messages[i];
+                CharSequence text = bundle.getCharSequence("text");
+                if (text == null
+                        || text.toString().trim().isEmpty()) {
+                    continue;
+                }
+                CharSequence sender =
+                        bundle.getCharSequence("sender");
+                String senderName = sender == null
+                        ? "" : sender.toString().trim();
+                Object senderPerson = null;
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        senderPerson = bundle.getParcelable(
+                                "sender_person");
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (senderName.isEmpty()) {
+                    senderName = personName(senderPerson);
+                }
+                ExtractedMessage extracted = new ExtractedMessage();
+                extracted.text = text.toString().trim();
+                long time = bundle.getLong("time", 0L);
+                extracted.time = time > 0 ? time : postTime;
+                extracted.sender = senderName;
+                extracted.own = isOwnMessage(senderPerson, user,
+                        senderName);
+                result.add(extracted);
+            }
+            if (!result.isEmpty()) {
+                return result;
             }
         }
 
-        if (result.length() > 0) return result.toString();
-
-        CharSequence bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
-        if (bigText != null && bigText.toString().trim().length() > 0) {
-            return bigText.toString();
-        }
-
-        CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
-        if (textLines != null) {
-            for (int i = 0; i < textLines.length; i++) {
-                if (textLines[i] != null && textLines[i].toString().trim().length() > 0) {
-                    if (result.length() > 0) result.append("\n");
-                    result.append(textLines[i].toString().trim());
+        String body = "";
+        CharSequence bigText =
+                extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        if (bigText != null
+                && bigText.toString().trim().length() > 0) {
+            body = bigText.toString();
+        } else {
+            CharSequence[] textLines = extras.getCharSequenceArray(
+                    Notification.EXTRA_TEXT_LINES);
+            if (textLines != null) {
+                StringBuilder joined = new StringBuilder();
+                for (int i = 0; i < textLines.length; i++) {
+                    if (textLines[i] != null
+                            && textLines[i].toString()
+                                    .trim().length() > 0) {
+                        if (joined.length() > 0) joined.append("\n");
+                        joined.append(textLines[i].toString().trim());
+                    }
                 }
+                body = joined.toString();
             }
-            if (result.length() > 0) return result.toString();
+            if (body.trim().isEmpty()) {
+                CharSequence text =
+                        extras.getCharSequence(Notification.EXTRA_TEXT);
+                if (text != null) body = text.toString();
+            }
+        }
+        body = body.trim();
+        if (body.isEmpty()) {
+            return result;
         }
 
-        CharSequence text = extras.getCharSequence(Notification.EXTRA_TEXT);
-        if (text != null && text.toString().trim().length() > 0) return text.toString();
+        String[] lines = body.split("\n");
+        // Éclatement seulement si la plupart des lignes ont la
+        // forme « Nom : message » ; sinon c'est un seul message
+        // multi-lignes, gardé entier.
+        int prefixed = 0;
+        for (int i = 0; i < lines.length; i++) {
+            if (senderPrefix(lines[i]) != null) prefixed++;
+        }
+        if (lines.length > 1 && prefixed >= lines.length - 1
+                && prefixed >= 2) {
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i].trim();
+                if (line.isEmpty()) continue;
+                String[] parts = senderPrefix(line);
+                ExtractedMessage extracted = new ExtractedMessage();
+                // Ordre conservé, heures approchées à la seconde.
+                extracted.time = postTime
+                        - (lines.length - 1 - i) * 1000L;
+                if (parts != null) {
+                    extracted.sender = parts[0];
+                    extracted.text = parts[1];
+                    extracted.own = isSelfLabel(parts[0]);
+                } else {
+                    extracted.text = line;
+                }
+                result.add(extracted);
+            }
+            return result;
+        }
 
-        return "";
+        ExtractedMessage single = new ExtractedMessage();
+        single.time = postTime;
+        String[] parts = senderPrefix(body);
+        if (parts != null && isSelfLabel(parts[0])) {
+            single.own = true;
+            single.sender = parts[0];
+            single.text = parts[1];
+        } else {
+            single.text = body;
+        }
+        result.add(single);
+        return result;
+    }
+
+    // « Nom : message » -> {Nom, message}, sinon null.
+    private String[] senderPrefix(String line) {
+        if (line == null) return null;
+        String trimmed = line.trim();
+        int colon = trimmed.indexOf(" : ");
+        int separatorLength = 3;
+        if (colon < 0) {
+            colon = trimmed.indexOf(": ");
+            separatorLength = 2;
+        }
+        if (colon <= 0 || colon > 80) return null;
+        String sender = trimmed.substring(0, colon).trim();
+        String text = trimmed.substring(
+                colon + separatorLength).trim();
+        if (sender.isEmpty() || text.isEmpty()
+                || sender.indexOf('\n') >= 0) {
+            return null;
+        }
+        return new String[]{sender, text};
     }
 
     private String firstNonEmpty(CharSequence first, CharSequence second, String fallback) {
