@@ -965,6 +965,13 @@ public class MainActivity extends Activity {
         final EditText input = new EditText(this);
         input.setHint("Colle ici le texte de ta sauvegarde WA Companion");
         input.setMinLines(4);
+        // Hauteur bornée : un long JSON collé ne doit pas pousser
+        // les boutons Importer/Annuler hors de l'écran.
+        input.setMaxLines(6);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        input.setVerticalScrollBarEnabled(true);
+        input.setMovementMethod(
+                android.text.method.ScrollingMovementMethod.getInstance());
         new AlertDialog.Builder(this)
                 .setTitle("Importer une mémoire locale")
                 .setMessage("Attention : l'import remplace l'historique local actuel.")
