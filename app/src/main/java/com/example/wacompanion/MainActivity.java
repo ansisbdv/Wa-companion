@@ -21,8 +21,10 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -40,6 +42,7 @@ import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -92,6 +95,7 @@ public class MainActivity extends Activity {
     private static final int BOT_ACCENT = Color.rgb(0, 229, 255);
     private static final long REFRESH_INTERVAL_MS = 1000L;
     private static final int REQUEST_IMPORT_FILE = 4101;
+    private static final int REQUEST_PICK_PHONE = 4102;
     // Une seule détection presse-papiers par lancement de l'application.
     private static boolean clipboardCheckDone = false;
     // Adresse du fichier de version publié avec chaque mise à jour.
@@ -109,6 +113,7 @@ public class MainActivity extends Activity {
     private static final int TEXT_SECONDARY = Color.rgb(134, 150, 160);
     private static final int DANGER_RED = Color.rgb(239, 83, 80);
 
+    private FrameLayout chatsFrameContainer;
     private LinearLayout chatsTabContainer;
     private LinearLayout botTabContainer;
     private ScrollView settingsTabContainer;
@@ -147,6 +152,14 @@ public class MainActivity extends Activity {
     private String botDraftText = "";
     private boolean botFocusInput = false;
     private ScrollView conversationBubbleScroll;
+    // Écran « Nouvelle conversation » (1.7) : démarrer un échange
+    // via WhatsApp, sans attendre une notification entrante.
+    private boolean newConversationOpen = false;
+    private int newConversationReturnTab = 0;
+    private EditText newConvNumberInput;
+    private EditText newConvMessageInput;
+    private String newConvNumberDraft = "";
+    private String newConvMessageDraft = "";
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private String lastRenderedSnapshot = "";
@@ -196,10 +209,23 @@ public class MainActivity extends Activity {
             savedListScrollY = savedInstanceState.getInt("listScrollY", 0);
             openConversationKey =
                     savedInstanceState.getString("openConversation", null);
+            newConversationOpen =
+                    savedInstanceState.getBoolean("newConversation", false);
+            newConversationReturnTab =
+                    savedInstanceState.getInt("newConversationTab", 0);
+            newConvNumberDraft =
+                    savedInstanceState.getString("newConvNumber", "");
+            newConvMessageDraft =
+                    savedInstanceState.getString("newConvMessage", "");
         }
 
         createInterface();
         saveAutoBackup();
+
+        if (newConversationOpen && openConversationKey == null) {
+            newConversationOpen = false;
+            showNewConversationScreen();
+        }
 
         if (openConversationKey != null) {
             String keyToReopen = openConversationKey;
@@ -232,11 +258,25 @@ public class MainActivity extends Activity {
         outState.putString("search", savedSearchQuery);
         outState.putInt("listScrollY", savedListScrollY);
         outState.putString("openConversation", openConversationKey);
+        if (newConvNumberInput != null) {
+            newConvNumberDraft =
+                    newConvNumberInput.getText().toString();
+        }
+        if (newConvMessageInput != null) {
+            newConvMessageDraft =
+                    newConvMessageInput.getText().toString();
+        }
+        outState.putBoolean("newConversation", newConversationOpen);
+        outState.putInt("newConversationTab", newConversationReturnTab);
+        outState.putString("newConvNumber", newConvNumberDraft);
+        outState.putString("newConvMessage", newConvMessageDraft);
     }
 
     @Override
     public void onBackPressed() {
-        if (openConversationKey != null) {
+        if (newConversationOpen) {
+            closeNewConversationScreen();
+        } else if (openConversationKey != null) {
             closeConversation();
         } else if (currentTab != 0) {
             switchTab(0);
@@ -578,7 +618,7 @@ public class MainActivity extends Activity {
         chatsScrollView = chatsScroll;
         notificationList = new LinearLayout(this);
         notificationList.setOrientation(LinearLayout.VERTICAL);
-        notificationList.setPadding(0, 0, 0, dp(16));
+        notificationList.setPadding(0, 0, 0, dp(96));
         chatsScroll.addView(notificationList);
 
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
@@ -586,9 +626,38 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT);
         chatsTabContainer.addView(chatsScroll, scrollLp);
 
+        // Bouton flottant « Nouvelle conversation » par-dessus la
+        // liste Messages, comme dans une vraie messagerie.
+        chatsFrameContainer = new FrameLayout(this);
+        chatsFrameContainer.addView(chatsTabContainer,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView newConvFab = makeText("+", 30, Color.BLACK, true);
+        newConvFab.setGravity(Gravity.CENTER);
+        GradientDrawable fabCircle = new GradientDrawable();
+        fabCircle.setShape(GradientDrawable.OVAL);
+        fabCircle.setColor(WA_GREEN_LIGHT);
+        newConvFab.setBackground(fabCircle);
+        newConvFab.setElevation(dp(6));
+        newConvFab.setContentDescription("Nouvelle conversation");
+        newConvFab.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(
+                        HapticFeedbackConstants.VIRTUAL_KEY);
+                showNewConversationScreen();
+            }
+        });
+        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
+                dp(58), dp(58));
+        fabLp.gravity = Gravity.BOTTOM | Gravity.END;
+        fabLp.setMargins(0, 0, dp(18), dp(18));
+        chatsFrameContainer.addView(newConvFab, fabLp);
+
         LinearLayout.LayoutParams mainContentLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(chatsTabContainer, mainContentLp);
+        root.addView(chatsFrameContainer, mainContentLp);
 
         botTabContainer = new LinearLayout(this);
         botTabContainer.setOrientation(LinearLayout.VERTICAL);
@@ -1770,6 +1839,8 @@ public class MainActivity extends Activity {
                     + "épinglées / à répondre ? »\n"
                     + "• « cherche <mot> », « ouvre les groupes », "
                     + "« ouvre WhatsApp »\n"
+                    + "• « nouvelle conversation » pour écrire à "
+                    + "quelqu'un sans attendre une notification\n"
                     + "• « nettoie les doublons », « tout marquer "
                     + "lu », « archive les anciennes »\n"
                     + "• « sauvegarde », « mise à jour », « active "
@@ -1778,6 +1849,22 @@ public class MainActivity extends Activity {
                     + "« une idée d'amélioration », « blague »\n"
                     + "Parle-moi normalement, je comprends les "
                     + "formulations courantes.");
+            return;
+        }
+
+        // Nouvelle conversation : démarrer un échange sans attendre
+        // une notification entrante.
+        if (hasAny(command, "nouvelle conversation",
+                "nouvelle conv", "ecrire a quelqu un",
+                "ecrire a un contact", "nouveau message",
+                "contacter quelqu un", "demarrer une conversation",
+                "commencer une conversation",
+                "lancer une conversation", "envoyer un message a")) {
+            setBotResponse("Je t'ouvre l'écran Nouvelle "
+                    + "conversation : choisis un contact ou tape un "
+                    + "numéro, et WhatsApp s'ouvrira avec la "
+                    + "conversation prête.");
+            showNewConversationScreen();
             return;
         }
 
@@ -3212,6 +3299,26 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode,
                                     Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_PICK_PHONE) {
+            if (resultCode == RESULT_OK && data != null
+                    && data.getData() != null) {
+                String[] picked = readPickedPhone(data.getData());
+                if (picked != null && !picked[0].isEmpty()) {
+                    newConvNumberDraft = picked[0];
+                    if (newConvNumberInput != null) {
+                        newConvNumberInput.setText(picked[0]);
+                        newConvNumberInput.setSelection(
+                                picked[0].length());
+                    }
+                    if (!picked[1].isEmpty()) {
+                        toast("Contact choisi : " + picked[1]);
+                    }
+                } else {
+                    toast("Numéro introuvable pour ce contact.");
+                }
+            }
+            return;
+        }
         if (requestCode != REQUEST_IMPORT_FILE
                 || resultCode != RESULT_OK || data == null) {
             return;
@@ -3249,11 +3356,11 @@ public class MainActivity extends Activity {
 
     private void switchTab(int tab) {
         currentTab = tab;
-        if (chatsTabContainer == null || botTabContainer == null
+        if (chatsFrameContainer == null || botTabContainer == null
                 || settingsTabContainer == null) {
             return;
         }
-        chatsTabContainer.setVisibility(
+        chatsFrameContainer.setVisibility(
                 tab == 0 ? View.VISIBLE : View.GONE);
         botTabContainer.setVisibility(
                 tab == 1 ? View.VISIBLE : View.GONE);
@@ -3365,7 +3472,8 @@ public class MainActivity extends Activity {
                 subtitle = "Les notifications de groupe apparaîtront ici.";
             } else {
                 title = "Aucune notification WhatsApp";
-                subtitle = "Active l'accès aux notifications, puis les prochains messages apparaîtront ici.";
+                subtitle = "Active l'accès aux notifications, puis les prochains messages apparaîtront ici. "
+                        + "Pour écrire à quelqu'un sans attendre, touche le bouton + en bas à droite.";
             }
 
             TextView emptyTitle = makeText(title, 16, TEXT_PRIMARY, true);
@@ -4508,6 +4616,343 @@ public class MainActivity extends Activity {
                     "Impossible d'ouvrir les réglages Android.",
                     Toast.LENGTH_SHORT).show();
         }
+    }
+
+    // ----------------------------------------------------------
+    // Nouvelle conversation (1.7)
+    // WA Companion ne peut ni lister les contacts WhatsApp ni
+    // envoyer un premier message tout seul : Android ne donne que
+    // les notifications. On démarre donc l'échange dans WhatsApp
+    // via un lien wa.me ; dès que la personne répond, sa réponse
+    // arrive en notification et la conversation apparaît ici.
+    // ----------------------------------------------------------
+
+    private void showNewConversationScreen() {
+        if (openConversationKey == null && !newConversationOpen) {
+            if (searchInput != null) {
+                savedSearchQuery = searchInput.getText().toString();
+            }
+            if (chatsScrollView != null) {
+                savedListScrollY = chatsScrollView.getScrollY();
+            }
+            newConversationReturnTab = currentTab;
+        }
+        newConversationOpen = true;
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(BG_DARK);
+        container.setPadding(dp(16), dp(16), dp(16), dp(14));
+        container.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(
+                            View v, WindowInsets insets) {
+                        v.setPadding(dp(16),
+                                dp(16) + insets.getSystemWindowInsetTop(),
+                                dp(16),
+                                dp(14) + insets.getSystemWindowInsetBottom());
+                        return insets;
+                    }
+                });
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView backBtn = makeText("←", 22, TEXT_SECONDARY, true);
+        backBtn.setPadding(dp(6), dp(6), dp(14), dp(6));
+        backBtn.setMinHeight(dp(48));
+        backBtn.setGravity(Gravity.CENTER_VERTICAL);
+        backBtn.setContentDescription("Retour");
+        backBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeNewConversationScreen();
+            }
+        });
+        header.addView(backBtn);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.addView(makeText(
+                "Nouvelle conversation", 19, TEXT_PRIMARY, true));
+        titleCol.addView(makeText(
+                "Écrire à quelqu'un sans attendre une notification",
+                12, TEXT_SECONDARY, false));
+        header.addView(titleCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        add(container, header, 14);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(page);
+        container.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout infoCard = new LinearLayout(this);
+        infoCard.setOrientation(LinearLayout.VERTICAL);
+        infoCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        infoCard.setBackground(roundBox(WA_GREEN_PILL, 16));
+        infoCard.addView(makeText(
+                "Comment ça marche", 14, TEXT_PRIMARY, true));
+        TextView infoText = makeText(
+                "WA Companion ne peut pas envoyer le premier message "
+                        + "tout seul : Android ne lui donne que les "
+                        + "notifications reçues. Ici, WhatsApp s'ouvre "
+                        + "avec la conversation prête à envoyer. Dès "
+                        + "que la personne te répond, sa réponse "
+                        + "arrivera en notification et la conversation "
+                        + "apparaîtra dans WA Companion.",
+                13, TEXT_PRIMARY, false);
+        infoText.setPadding(0, dp(6), 0, 0);
+        infoCard.addView(infoText);
+        add(page, infoCard, 18);
+
+        add(page, makeText("Numéro de téléphone", 14,
+                TEXT_PRIMARY, true), 6);
+        newConvNumberInput = new EditText(this);
+        newConvNumberInput.setSingleLine(true);
+        newConvNumberInput.setInputType(InputType.TYPE_CLASS_PHONE);
+        newConvNumberInput.setBackground(roundBox(SURFACE_DARK, 14));
+        newConvNumberInput.setTextColor(TEXT_PRIMARY);
+        newConvNumberInput.setHintTextColor(TEXT_SECONDARY);
+        newConvNumberInput.setHint("+33 6 12 34 56 78");
+        newConvNumberInput.setTextSize(16);
+        newConvNumberInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        newConvNumberInput.setMinHeight(dp(52));
+        if (newConvNumberDraft != null
+                && !newConvNumberDraft.isEmpty()) {
+            newConvNumberInput.setText(newConvNumberDraft);
+            newConvNumberInput.setSelection(
+                    newConvNumberDraft.length());
+        }
+        add(page, newConvNumberInput, 6);
+        add(page, makeText(
+                "Format international conseillé (+33...). "
+                        + "Un numéro français en 06 / 07 est aussi "
+                        + "accepté.",
+                12, TEXT_SECONDARY, false), 12);
+
+        Button pickBtn = new Button(this);
+        pickBtn.setText("👤  Choisir un contact");
+        pickBtn.setAllCaps(false);
+        pickBtn.setTextSize(15);
+        pickBtn.setTextColor(TEXT_PRIMARY);
+        pickBtn.setBackground(roundBox(SURFACE_DARK, 14));
+        pickBtn.setMinHeight(dp(52));
+        pickBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveNewConversationDrafts();
+                pickContactPhone();
+            }
+        });
+        add(page, pickBtn, 18);
+
+        add(page, makeText("Message (optionnel)", 14,
+                TEXT_PRIMARY, true), 6);
+        newConvMessageInput = new EditText(this);
+        newConvMessageInput.setInputType(
+                InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        newConvMessageInput.setBackground(roundBox(SURFACE_DARK, 14));
+        newConvMessageInput.setTextColor(TEXT_PRIMARY);
+        newConvMessageInput.setHintTextColor(TEXT_SECONDARY);
+        newConvMessageInput.setHint("Salut ! ...");
+        newConvMessageInput.setTextSize(15);
+        newConvMessageInput.setMinLines(3);
+        newConvMessageInput.setGravity(Gravity.TOP);
+        newConvMessageInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        if (newConvMessageDraft != null
+                && !newConvMessageDraft.isEmpty()) {
+            newConvMessageInput.setText(newConvMessageDraft);
+            newConvMessageInput.setSelection(
+                    newConvMessageDraft.length());
+        }
+        add(page, newConvMessageInput, 18);
+
+        Button openBtn = new Button(this);
+        openBtn.setText("Ouvrir dans WhatsApp");
+        openBtn.setAllCaps(false);
+        openBtn.setTextSize(16);
+        openBtn.setTypeface(null, Typeface.BOLD);
+        openBtn.setTextColor(Color.BLACK);
+        openBtn.setBackground(roundBox(WA_GREEN_LIGHT, 16));
+        openBtn.setMinHeight(dp(56));
+        openBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveNewConversationDrafts();
+                openWhatsAppChat(newConvNumberDraft,
+                        newConvMessageDraft);
+            }
+        });
+        add(page, openBtn, 12);
+
+        add(page, makeText(
+                "Aucun numéro n'est enregistré ni envoyé par "
+                        + "WA Companion : le lien wa.me est simplement "
+                        + "ouvert dans WhatsApp.",
+                12, TEXT_SECONDARY, false), 4);
+
+        setContentView(container);
+        container.requestApplyInsets();
+        if (newConvNumberDraft == null
+                || newConvNumberDraft.isEmpty()) {
+            newConvNumberInput.requestFocus();
+        }
+    }
+
+    private void saveNewConversationDrafts() {
+        if (newConvNumberInput != null) {
+            newConvNumberDraft =
+                    newConvNumberInput.getText().toString();
+        }
+        if (newConvMessageInput != null) {
+            newConvMessageDraft =
+                    newConvMessageInput.getText().toString();
+        }
+    }
+
+    private void closeNewConversationScreen() {
+        saveNewConversationDrafts();
+        newConversationOpen = false;
+        newConvNumberInput = null;
+        newConvMessageInput = null;
+        currentTab = newConversationReturnTab;
+        createInterface();
+        lastRenderedSnapshot = "";
+        refreshIfChanged();
+        updatePermission();
+        if (currentTab == 0 && chatsScrollView != null) {
+            final ScrollView scrollToRestore = chatsScrollView;
+            final int scrollY = savedListScrollY;
+            scrollToRestore.post(new Runnable() {
+                @Override
+                public void run() {
+                    scrollToRestore.scrollTo(0, scrollY);
+                }
+            });
+        }
+    }
+
+    // Choisir un numéro dans les contacts du téléphone, sans
+    // permission contacts : Android renvoie uniquement le numéro
+    // choisi par l'utilisateur.
+    private void pickContactPhone() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_PICK,
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
+            startActivityForResult(intent, REQUEST_PICK_PHONE);
+        } catch (Exception e) {
+            toast("Impossible d'ouvrir les contacts. "
+                    + "Tape le numéro à la main.");
+        }
+    }
+
+    // Renvoie {numéro, nom} du contact choisi, ou null.
+    private String[] readPickedPhone(Uri uri) {
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri,
+                    new String[]{
+                            ContactsContract.CommonDataKinds.Phone.NUMBER,
+                            ContactsContract.CommonDataKinds.Phone
+                                    .DISPLAY_NAME},
+                    null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                String number = cursor.getString(0);
+                String name = cursor.getString(1);
+                return new String[]{
+                        number == null ? "" : number.trim(),
+                        name == null ? "" : name.trim()};
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+        return null;
+    }
+
+    // Nettoie un numéro pour wa.me : chiffres uniquement, indicatif
+    // pays sans + ni 00. Un numéro français national (06/07...)
+    // devient 33... Renvoie null si le numéro semble invalide.
+    private String cleanPhoneForWaMe(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        boolean international = value.startsWith("+");
+        StringBuilder digits = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= '0' && c <= '9') {
+                digits.append(c);
+            }
+        }
+        String number = digits.toString();
+        if (!international && number.startsWith("00")) {
+            number = number.substring(2);
+            international = true;
+        }
+        if (!international && number.length() == 10
+                && number.startsWith("0")) {
+            // Numéro français national : 06 12 34 56 78 -> 33612345678
+            number = "33" + number.substring(1);
+        }
+        if (number.length() < 8 || number.length() > 15
+                || number.startsWith("0")) {
+            return null;
+        }
+        return number;
+    }
+
+    private void openWhatsAppChat(String rawNumber, String message) {
+        String number = cleanPhoneForWaMe(rawNumber);
+        if (number == null) {
+            toast("Numéro invalide. Exemple : +33 6 12 34 56 78");
+            if (newConvNumberInput != null) {
+                newConvNumberInput.requestFocus();
+            }
+            return;
+        }
+        Uri.Builder builder = new Uri.Builder()
+                .scheme("https")
+                .authority("wa.me")
+                .appendPath(number);
+        String text = message == null ? "" : message.trim();
+        if (!text.isEmpty()) {
+            builder.appendQueryParameter("text", text);
+        }
+        Uri uri = builder.build();
+
+        // WhatsApp d'abord, puis WhatsApp Business, puis le
+        // navigateur en dernier recours.
+        String[] packages = new String[]{
+                "com.whatsapp", "com.whatsapp.w4b", null};
+        for (int i = 0; i < packages.length; i++) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                if (packages[i] != null) {
+                    intent.setPackage(packages[i]);
+                }
+                startActivity(intent);
+                toast("Conversation prête dans WhatsApp. "
+                        + "Dès que la personne répond, elle "
+                        + "apparaîtra ici.");
+                return;
+            } catch (Exception e) {
+                // On essaie le repli suivant.
+            }
+        }
+        toast("Impossible d'ouvrir WhatsApp. "
+                + "Vérifie qu'il est installé.");
     }
 
     private void openWhatsApp() {
