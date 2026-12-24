@@ -75,6 +75,12 @@ public class MainActivity extends Activity {
     private static final String WA_BOT_ADVICE_INDEX = "wa_bot_advice_index";
     private static final String WA_BOT_LAST_OBSERVATION =
             "wa_bot_last_observation";
+    private static final String WA_BOT_XP = "wa_bot_xp";
+    private static final String WA_BOT_LAST_RESPONSE =
+            "wa_bot_last_response";
+    private static final int BOT_BG = Color.rgb(16, 12, 34);
+    private static final int BOT_SURFACE = Color.rgb(34, 27, 64);
+    private static final int BOT_ACCENT = Color.rgb(0, 229, 255);
     private static final long REFRESH_INTERVAL_MS = 1000L;
     private static final int REQUEST_IMPORT_FILE = 4101;
     // Une seule détection presse-papiers par lancement de l'application.
@@ -572,6 +578,7 @@ public class MainActivity extends Activity {
 
         botTabContainer = new LinearLayout(this);
         botTabContainer.setOrientation(LinearLayout.VERTICAL);
+        botTabContainer.setBackgroundColor(BOT_BG);
         botTabContainer.setVisibility(View.GONE);
         LinearLayout.LayoutParams botContentLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
@@ -740,9 +747,11 @@ public class MainActivity extends Activity {
         logBotObservation(observation);
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(BOT_BG);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(16), dp(12), dp(16), dp(24));
+        page.setBackgroundColor(BOT_BG);
+        page.setPadding(dp(16), dp(16), dp(16), dp(28));
         scroll.addView(page);
         botTabContainer.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -753,23 +762,23 @@ public class MainActivity extends Activity {
         heroRow.setOrientation(LinearLayout.HORIZONTAL);
         heroRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView avatar = makeText("🤖", 30, Color.WHITE, true);
+        TextView avatar = makeText("🤖", 48, Color.WHITE, true);
         avatar.setGravity(Gravity.CENTER);
         GradientDrawable avatarBg = new GradientDrawable();
         avatarBg.setShape(GradientDrawable.OVAL);
-        avatarBg.setColor(WA_GREEN);
+        avatarBg.setColor(Color.rgb(124, 77, 255));
         avatar.setBackground(avatarBg);
         LinearLayout.LayoutParams avatarLp = new LinearLayout.LayoutParams(
-                dp(64), dp(64));
+                dp(96), dp(96));
         avatarLp.rightMargin = dp(14);
         heroRow.addView(avatar, avatarLp);
 
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
-        heroText.addView(makeText("WA-Bot", 22, TEXT_PRIMARY, true));
+        heroText.addView(makeText("WA-Bot", 32, TEXT_PRIMARY, true));
         heroText.addView(makeText(
                 botMood(permissionEnabled, todoCount, duplicateCount),
-                14, accentColor, true));
+                15, BOT_ACCENT, true));
         heroText.addView(makeText(
                 "Mini IA faite de code, avec un seul but : "
                         + "améliorer WA Companion.",
@@ -782,6 +791,33 @@ public class MainActivity extends Activity {
                         + "Aucune conversation n'est envoyée sur internet.",
                 12, TEXT_SECONDARY, false), 0);
         add(page, hero, 16);
+
+        int healthScore = botHealthScore(permissionEnabled, todoCount,
+                duplicateCount, bigBubbles, autoBackupTime);
+        int botXp = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt(WA_BOT_XP, 0);
+        int botLevel = botXp / 50 + 1;
+        LinearLayout dashboard = botCard();
+        add(dashboard, makeText(
+                "Tableau de bord WA-Bot", 16, TEXT_PRIMARY, true), 8);
+        add(dashboard, makeText(
+                "Santé de l'app : " + healthScore + "/100",
+                26, BOT_ACCENT, true), 6);
+        add(dashboard, makeText(
+                healthScore >= 85
+                        ? "État excellent. Je surveille, tu respires."
+                        : healthScore >= 60
+                                ? "État correct, avec quelques réglages "
+                                        + "à faire ci-dessous."
+                                : "État à améliorer : suis mes actions "
+                                        + "priorisées, je te guide.",
+                13, TEXT_SECONDARY, false), 8);
+        add(dashboard, makeText(
+                "Niveau WA-Bot : " + botLevel + " • " + botXp
+                        + " XP • encore " + (50 - (botXp % 50))
+                        + " XP avant le niveau " + (botLevel + 1),
+                14, TEXT_PRIMARY, true), 0);
+        add(page, dashboard, 16);
 
         LinearLayout analysis = botCard();
         add(analysis, makeText(
@@ -830,6 +866,7 @@ public class MainActivity extends Activity {
                         int next = prefs.getInt(WA_BOT_ADVICE_INDEX, 0) + 1;
                         prefs.edit().putInt(WA_BOT_ADVICE_INDEX, next)
                                 .apply();
+                        gainBotXp(2);
                         logBotObservation(
                                 "Conseil demandé par Vioue.");
                         rebuildBotView();
@@ -837,6 +874,39 @@ public class MainActivity extends Activity {
                 }), new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         add(page, adviceCard, 16);
+
+        LinearLayout commandCard = botCard();
+        add(commandCard, makeText(
+                "Donne-moi un ordre", 16, TEXT_PRIMARY, true), 6);
+        add(commandCard, makeText(
+                "Écris par exemple : aide, stats, à répondre, "
+                        + "nettoyer, sauvegarde, mise à jour, discret, "
+                        + "conseil, santé.",
+                12, TEXT_SECONDARY, false), 10);
+        final EditText commandInput = new EditText(this);
+        commandInput.setSingleLine(true);
+        commandInput.setHint("Ordre pour WA-Bot...");
+        commandInput.setTextColor(TEXT_PRIMARY);
+        commandInput.setHintTextColor(TEXT_SECONDARY);
+        commandInput.setBackground(roundBox(BOT_BG, 14));
+        commandInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        add(commandCard, commandInput, 10);
+        commandCard.addView(botButton("Exécuter", true,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        runBotCommand(
+                                commandInput.getText().toString());
+                    }
+                }), new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        String lastResponse = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(WA_BOT_LAST_RESPONSE, "");
+        if (lastResponse != null && !lastResponse.isEmpty()) {
+            add(commandCard, makeText("🤖 " + lastResponse, 14,
+                    BOT_ACCENT, false), 0);
+        }
+        add(page, commandCard, 16);
 
         LinearLayout ideas = botCard();
         add(ideas, makeText(
@@ -969,6 +1039,48 @@ public class MainActivity extends Activity {
                 });
         add(page, ideas, 16);
 
+        LinearLayout groupCard = botCard();
+        add(groupCard, makeText(
+                "Actions puissantes", 16, TEXT_PRIMARY, true), 6);
+        add(groupCard, makeText(
+                "Actions groupées locales, toujours avec confirmation "
+                        + "quand elles modifient ton historique.",
+                12, TEXT_SECONDARY, false), 12);
+        addBotSuggestion(groupCard,
+                "Tout marquer comme lu",
+                "Les badges À répondre disparaissent localement. "
+                        + "WhatsApp n'est pas modifié.",
+                "Marquer toutes les conversations comme lues",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        confirmBotGroupAction("read");
+                    }
+                });
+        addBotSuggestion(groupCard,
+                "Archiver les anciennes conversations lues",
+                "Archive localement les conversations sans attente, "
+                        + "non épinglées, inactives depuis plus de 7 jours.",
+                "Archiver les anciennes conversations lues",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        confirmBotGroupAction("archive");
+                    }
+                });
+        addBotSuggestion(groupCard,
+                "Nettoyer les doublons exacts",
+                "Retire uniquement les éléments strictement identiques "
+                        + "de l'historique local.",
+                "Supprimer les doublons exacts",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        confirmCleanDuplicates();
+                    }
+                });
+        add(page, groupCard, 16);
+
         LinearLayout journal = botCard();
         add(journal, makeText(
                 "Journal de WA-Bot", 16, TEXT_PRIMARY, true), 8);
@@ -995,11 +1107,228 @@ public class MainActivity extends Activity {
         add(page, journal, 0);
     }
 
+    private int botHealthScore(boolean permissionEnabled, int todoCount,
+                               int duplicateCount, int bigBubbles,
+                               long autoBackupTime) {
+        int score = 100;
+        if (!permissionEnabled) score -= 30;
+        score -= Math.min(30, todoCount * 4);
+        score -= Math.min(20, duplicateCount * 5);
+        score -= Math.min(10, bigBubbles * 2);
+        long weekMs = 7L * 24L * 60L * 60L * 1000L;
+        if (autoBackupTime <= 0
+                || System.currentTimeMillis() - autoBackupTime > weekMs) {
+            score -= 10;
+        }
+        if (score < 0) score = 0;
+        if (score > 100) score = 100;
+        return score;
+    }
+
+    private void gainBotXp(int points) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int xp = prefs.getInt(WA_BOT_XP, 0) + points;
+        prefs.edit().putInt(WA_BOT_XP, xp).apply();
+    }
+
+    private void setBotResponse(String response) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(WA_BOT_LAST_RESPONSE, response)
+                .apply();
+    }
+
+    private void runBotCommand(String rawCommand) {
+        String command = normalizeForSearch(
+                rawCommand == null ? "" : rawCommand);
+        if (command.isEmpty()) {
+            setBotResponse("Écris un ordre, par exemple : aide.");
+            rebuildBotView();
+            return;
+        }
+        gainBotXp(1);
+        logBotObservation("Ordre reçu : " + command + ".");
+
+        if (command.contains("aide") || command.contains("help")) {
+            setBotResponse("Je comprends : stats, à répondre, nettoyer, "
+                    + "sauvegarde, mise à jour, discret, conseil, santé, "
+                    + "tout lu, archiver anciennes.");
+            rebuildBotView();
+        } else if (command.contains("stats")
+                || command.contains("statistique")) {
+            ArrayList<NotificationItem> items = loadNotifications();
+            ArrayList<Conversation> conversations =
+                    buildConversations(items);
+            int todo = 0;
+            for (int i = 0; i < conversations.size(); i++) {
+                if (conversations.get(i).todo
+                        && !conversations.get(i).archived) todo++;
+            }
+            setBotResponse(conversations.size() + " conversations, "
+                    + items.size() + " éléments, " + todo
+                    + " à répondre. Version " + installedVersionName()
+                    + ".");
+            rebuildBotView();
+        } else if (command.contains("sante")
+                || command.contains("score")) {
+            ArrayList<NotificationItem> items = loadNotifications();
+            ArrayList<Conversation> conversations =
+                    buildConversations(items);
+            int todo = 0;
+            int big = 0;
+            for (int i = 0; i < conversations.size(); i++) {
+                if (conversations.get(i).todo
+                        && !conversations.get(i).archived) todo++;
+            }
+            for (int i = 0; i < items.size(); i++) {
+                if (items.get(i).message.length() > 500
+                        || countLines(items.get(i).message) >= 4) big++;
+            }
+            int score = botHealthScore(hasNotificationAccess(), todo,
+                    countExactDuplicates(items), big,
+                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                            .getLong(AUTO_BACKUP_TIME, 0));
+            setBotResponse("Santé de l'app : " + score + "/100.");
+            rebuildBotView();
+        } else if (command.contains("repondre")
+                || command.contains("attente")) {
+            setBotResponse("Je t'ouvre les conversations à répondre.");
+            currentFilter = "todo";
+            switchTab(0);
+            lastRenderedSnapshot = "";
+            refreshIfChanged();
+        } else if (command.contains("nettoyer")
+                || command.contains("doublon")) {
+            setBotResponse("Je vérifie les doublons exacts. "
+                    + "Je te demanderai confirmation avant de retirer "
+                    + "quoi que ce soit.");
+            rebuildBotView();
+            confirmCleanDuplicates();
+        } else if (command.contains("sauvegarde")
+                || command.contains("export")) {
+            saveAutoBackup();
+            gainBotXp(5);
+            setBotResponse("Sauvegarde automatique faite. "
+                    + "Je t'ouvre aussi l'export à garder dans tes notes.");
+            rebuildBotView();
+            exportLocalMemory();
+        } else if (command.contains("mise a jour")
+                || command.contains("update")) {
+            setBotResponse("Je vérifie si une nouvelle version "
+                    + "de WA Companion est disponible.");
+            rebuildBotView();
+            checkForUpdate();
+        } else if (command.contains("discret")) {
+            boolean next = !discreetMode;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean("discreet_mode", next).apply();
+            discreetMode = next;
+            gainBotXp(5);
+            setBotResponse(next
+                    ? "Mode discret activé. Les aperçus sont masqués."
+                    : "Mode discret désactivé.");
+            recreate();
+        } else if (command.contains("conseil")) {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            prefs.edit().putInt(WA_BOT_ADVICE_INDEX,
+                    prefs.getInt(WA_BOT_ADVICE_INDEX, 0) + 1).apply();
+            setBotResponse(currentBotAdvice());
+            rebuildBotView();
+        } else if (command.contains("tout lu")
+                || command.contains("marquer lu")) {
+            setBotResponse("Je te demande confirmation avant de tout "
+                    + "marquer comme lu.");
+            rebuildBotView();
+            confirmBotGroupAction("read");
+        } else if (command.contains("archiver")) {
+            setBotResponse("Je te demande confirmation avant "
+                    + "d'archiver les anciennes conversations lues.");
+            rebuildBotView();
+            confirmBotGroupAction("archive");
+        } else if (command.contains("bonjour")
+                || command.contains("salut")) {
+            setBotResponse("Salut Vioue ! Mon but est simple : "
+                    + "rendre WA Companion meilleur, un conseil "
+                    + "à la fois.");
+            rebuildBotView();
+        } else {
+            setBotResponse("Je n'ai pas compris cet ordre. "
+                    + "Écris « aide » pour voir ce que je sais faire.");
+            rebuildBotView();
+        }
+    }
+
+    private void confirmBotGroupAction(final String action) {
+        boolean readAction = "read".equals(action);
+        new AlertDialog.Builder(this)
+                .setTitle(readAction
+                        ? "Tout marquer comme lu ?"
+                        : "Archiver les anciennes conversations lues ?")
+                .setMessage(readAction
+                        ? "Toutes les conversations locales passeront "
+                                + "en lues. WhatsApp ne sera pas modifié."
+                        : "Les conversations lues, non épinglées et "
+                                + "inactives depuis plus de 7 jours seront "
+                                + "archivées localement. WhatsApp ne sera "
+                                + "pas modifié.")
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Confirmer",
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                runBotGroupAction(action);
+                            }
+                        })
+                .show();
+    }
+
+    private void runBotGroupAction(String action) {
+        ArrayList<Conversation> conversations =
+                buildConversations(loadNotifications());
+        int changed = 0;
+        long weekMs = 7L * 24L * 60L * 60L * 1000L;
+        long cutoff = System.currentTimeMillis() - weekMs;
+        for (int i = 0; i < conversations.size(); i++) {
+            Conversation conversation = conversations.get(i);
+            if ("read".equals(action)) {
+                if (conversation.todo) {
+                    long latestIncoming = 0L;
+                    for (int j = 0; j < conversation.items.size(); j++) {
+                        NotificationItem item = conversation.items.get(j);
+                        if (!isOwn(item) && item.time > latestIncoming) {
+                            latestIncoming = item.time;
+                        }
+                    }
+                    updateState(conversation, "readTime", latestIncoming);
+                    updateState(conversation, "manualTodo", false);
+                    changed++;
+                }
+            } else if ("archive".equals(action)) {
+                if (!conversation.todo && !conversation.archived
+                        && !conversation.pinned
+                        && conversation.latest.time < cutoff) {
+                    updateState(conversation, "archived", true);
+                    changed++;
+                }
+            }
+        }
+        gainBotXp(changed > 0 ? 10 : 2);
+        String response = "read".equals(action)
+                ? changed + " conversation(s) marquée(s) comme lue(s)."
+                : changed + " ancienne(s) conversation(s) archivée(s).";
+        setBotResponse(response);
+        logBotObservation("Action groupée : " + response);
+        lastRenderedSnapshot = "";
+        refreshIfChanged();
+        rebuildBotView();
+        toast(response);
+    }
+
     private LinearLayout botCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(16), dp(16), dp(16));
-        card.setBackground(roundBox(SURFACE_DARK, 16));
+        card.setBackground(roundBox(BOT_SURFACE, 20));
         return card;
     }
 
@@ -1013,7 +1342,7 @@ public class MainActivity extends Activity {
                 ? Typeface.BOLD : Typeface.NORMAL);
         button.setAllCaps(false);
         button.setBackground(roundBox(
-                primary ? accentColor : BG_DARK, 12));
+                primary ? BOT_ACCENT : BOT_BG, 12));
         button.setOnClickListener(listener);
         return button;
     }
@@ -1127,6 +1456,7 @@ public class MainActivity extends Activity {
                                 }
                                 saveNotifications(kept);
                                 saveAutoBackup();
+                                gainBotXp(10);
                                 logBotObservation("Nettoyage effectué : "
                                         + duplicates
                                         + " doublon(s) retiré(s).");
