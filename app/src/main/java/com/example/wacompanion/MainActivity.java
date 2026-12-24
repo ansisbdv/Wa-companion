@@ -3,16 +3,20 @@ package com.example.wacompanion;
 import android.app.ActionBar;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.database.Cursor;
 import android.net.Uri;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -61,6 +65,8 @@ public class MainActivity extends Activity {
     private static final String PREFS = "wa_companion";
     private static final String HISTORY = "notifications";
     private static final String CONVERSATION_STATE = "conversation_state";
+    private static final String AUTO_BACKUP = "auto_backup";
+    private static final String AUTO_BACKUP_TIME = "auto_backup_time";
     private static final long REFRESH_INTERVAL_MS = 1000L;
     // Adresse du fichier de version publié avec chaque mise à jour.
     // Elle sera remplie quand l'hébergement des versions sera créé.
@@ -126,12 +132,17 @@ public class MainActivity extends Activity {
             window.setNavigationBarColor(BG_DARK);
         }
 
+        // Si l'historique est vide mais qu'une sauvegarde automatique
+        // existe, on la restaure avant d'afficher l'interface.
+        restoreAutoBackupIfNeeded();
+
         SharedPreferences uiPrefs =
                 getSharedPreferences(PREFS, MODE_PRIVATE);
         accentColor = uiPrefs.getInt("accent_color", WA_GREEN_LIGHT);
         discreetMode = uiPrefs.getBoolean("discreet_mode", false);
 
         createInterface();
+        saveAutoBackup();
     }
 
     @Override
@@ -612,8 +623,19 @@ public class MainActivity extends Activity {
                 "Version installée : " + installedVersionName()
                         + ". Le bouton ci-dessous cherche une version plus récente, "
                         + "la télécharge, puis Android te demande de confirmer "
-                        + "l'installation. Tes conversations sont conservées.",
+                        + "l'installation. Tes conversations sont conservées "
+                        + "automatiquement, sans import manuel.",
                 13, TEXT_SECONDARY, false), 12);
+        long autoBackupTime = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getLong(AUTO_BACKUP_TIME, 0);
+        if (autoBackupTime > 0) {
+            add(updateCard, makeText(
+                    "Dernière sauvegarde automatique : "
+                            + formatFullTime(autoBackupTime)
+                            + ". Elle se restaure toute seule si "
+                            + "l'historique local est vide.",
+                    12, TEXT_SECONDARY, false), 12);
+        }
 
         Button updateBtn = new Button(this);
         updateBtn.setText("Vérifier les mises à jour");
@@ -742,9 +764,7 @@ public class MainActivity extends Activity {
                                                 new DialogInterface.OnClickListener() {
                                                     @Override
                                                     public void onClick(DialogInterface d, int w) {
-                                                        startActivity(new Intent(
-                                                                Intent.ACTION_VIEW,
-                                                                Uri.parse(apkUrl)));
+                                                        downloadUpdate(apkUrl);
                                                     }
                                                 })
                                         .setNegativeButton("Plus tard", null)
@@ -766,17 +786,171 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void exportLocalMemory() {
+    private JSONObject buildBackupJson() throws JSONException {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        JSONObject backup = new JSONObject();
+        backup.put("app", "WA Companion");
+        backup.put("exportedAt", System.currentTimeMillis());
+        backup.put(HISTORY, new JSONArray(prefs.getString(HISTORY, "[]")));
+        backup.put(CONVERSATION_STATE,
+                new JSONObject(prefs.getString(CONVERSATION_STATE, "{}")));
+        backup.put("accent_color", prefs.getInt("accent_color", WA_GREEN_LIGHT));
+        backup.put("discreet_mode", prefs.getBoolean("discreet_mode", false));
+        return backup;
+    }
+
+    // Copie de secours interne, mise à jour à chaque démarrage et
+    // juste avant le téléchargement d'une mise à jour.
+    private void saveAutoBackup() {
         try {
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-            JSONObject backup = new JSONObject();
-            backup.put("app", "WA Companion");
-            backup.put("exportedAt", System.currentTimeMillis());
-            backup.put(HISTORY, new JSONArray(prefs.getString(HISTORY, "[]")));
-            backup.put(CONVERSATION_STATE,
-                    new JSONObject(prefs.getString(CONVERSATION_STATE, "{}")));
-            backup.put("accent_color", prefs.getInt("accent_color", WA_GREEN_LIGHT));
-            backup.put("discreet_mode", prefs.getBoolean("discreet_mode", false));
+            JSONArray history = new JSONArray(prefs.getString(HISTORY, "[]"));
+            if (history.length() == 0) {
+                return;
+            }
+            prefs.edit()
+                    .putString(AUTO_BACKUP, buildBackupJson().toString())
+                    .putLong(AUTO_BACKUP_TIME, System.currentTimeMillis())
+                    .apply();
+        } catch (Exception e) {
+            // Sauvegarde automatique silencieuse : en cas d'échec,
+            // l'export manuel reste disponible.
+        }
+    }
+
+    // Restauration silencieuse si l'historique est vide alors qu'une
+    // sauvegarde automatique non vide existe.
+    private void restoreAutoBackupIfNeeded() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            JSONArray history = new JSONArray(prefs.getString(HISTORY, "[]"));
+            if (history.length() > 0) {
+                return;
+            }
+            String saved = prefs.getString(AUTO_BACKUP, "");
+            if (saved == null || saved.isEmpty()) {
+                return;
+            }
+            JSONObject backup = new JSONObject(saved);
+            if (!"WA Companion".equals(backup.optString("app", ""))) {
+                return;
+            }
+            JSONArray savedHistory = backup.optJSONArray(HISTORY);
+            if (savedHistory == null || savedHistory.length() == 0) {
+                return;
+            }
+            JSONObject state = backup.optJSONObject(CONVERSATION_STATE);
+            prefs.edit()
+                    .putString(HISTORY, savedHistory.toString())
+                    .putString(CONVERSATION_STATE,
+                            state == null ? "{}" : state.toString())
+                    .putInt("accent_color",
+                            backup.optInt("accent_color", WA_GREEN_LIGHT))
+                    .putBoolean("discreet_mode",
+                            backup.optBoolean("discreet_mode", false))
+                    .apply();
+        } catch (Exception e) {
+            // Restauration silencieuse : l'import manuel reste possible.
+        }
+    }
+
+    private void downloadUpdate(final String apkUrl) {
+        saveAutoBackup();
+        final DownloadManager manager = (DownloadManager)
+                getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager == null) {
+            openUpdateInBrowser(apkUrl);
+            return;
+        }
+        final long downloadId;
+        try {
+            DownloadManager.Request request =
+                    new DownloadManager.Request(Uri.parse(apkUrl));
+            request.setTitle("WA Companion");
+            request.setDescription("Téléchargement de la mise à jour");
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, "WA-Companion.apk");
+            request.setMimeType("application/vnd.android.package-archive");
+            downloadId = manager.enqueue(request);
+        } catch (Exception e) {
+            openUpdateInBrowser(apkUrl);
+            return;
+        }
+        toast("Téléchargement de la mise à jour...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean finished = false;
+                boolean success = false;
+                for (int i = 0; i < 600 && !finished; i++) {
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    Cursor cursor = manager.query(
+                            new DownloadManager.Query()
+                                    .setFilterById(downloadId));
+                    if (cursor != null) {
+                        if (cursor.moveToFirst()) {
+                            int status = cursor.getInt(cursor.getColumnIndex(
+                                    DownloadManager.COLUMN_STATUS));
+                            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                                finished = true;
+                                success = true;
+                            } else if (status == DownloadManager.STATUS_FAILED) {
+                                finished = true;
+                            }
+                        }
+                        cursor.close();
+                    }
+                }
+                final boolean downloadOk = success;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!downloadOk) {
+                            toast("Téléchargement impossible, "
+                                    + "ouverture dans le navigateur.");
+                            openUpdateInBrowser(apkUrl);
+                            return;
+                        }
+                        Uri fileUri = manager.getUriForDownloadedFile(downloadId);
+                        if (fileUri == null) {
+                            openUpdateInBrowser(apkUrl);
+                            return;
+                        }
+                        try {
+                            Intent install = new Intent(Intent.ACTION_VIEW);
+                            install.setDataAndType(fileUri,
+                                    "application/vnd.android.package-archive");
+                            install.addFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(install);
+                        } catch (Exception e) {
+                            toast("Installation impossible, "
+                                    + "ouverture dans le navigateur.");
+                            openUpdateInBrowser(apkUrl);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void openUpdateInBrowser(String apkUrl) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)));
+        } catch (Exception e) {
+            toast("Impossible d'ouvrir le téléchargement.");
+        }
+    }
+
+    private void exportLocalMemory() {
+        try {
+            JSONObject backup = buildBackupJson();
             Intent share = new Intent(Intent.ACTION_SEND);
             share.setType("text/plain");
             share.putExtra(Intent.EXTRA_SUBJECT, "Sauvegarde WA Companion");
