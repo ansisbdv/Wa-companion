@@ -36,6 +36,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
@@ -108,6 +109,16 @@ public class MainActivity extends Activity {
     private String currentFilter = "all";
     private int accentColor = WA_GREEN_LIGHT;
     private boolean discreetMode = false;
+    // État d'écran conservé : onglet, recherche, défilement et
+    // conversation ouverte (retour Android, rotation, recreate()).
+    private boolean settingsTabSelected = false;
+    private String savedSearchQuery = "";
+    private int savedListScrollY = 0;
+    private ScrollView chatsScrollView;
+    private String openConversationKey = null;
+    private String lastConversationSignature = "";
+    private EditText conversationReplyField;
+    private ScrollView conversationBubbleScroll;
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private String lastRenderedSnapshot = "";
@@ -147,8 +158,61 @@ public class MainActivity extends Activity {
         accentColor = uiPrefs.getInt("accent_color", WA_GREEN_LIGHT);
         discreetMode = uiPrefs.getBoolean("discreet_mode", false);
 
+        if (savedInstanceState != null) {
+            settingsTabSelected =
+                    savedInstanceState.getBoolean("settingsTab", false);
+            currentFilter = savedInstanceState.getString("filter", "all");
+            savedSearchQuery =
+                    savedInstanceState.getString("search", "");
+            savedListScrollY = savedInstanceState.getInt("listScrollY", 0);
+            openConversationKey =
+                    savedInstanceState.getString("openConversation", null);
+        }
+
         createInterface();
         saveAutoBackup();
+
+        if (openConversationKey != null) {
+            String keyToReopen = openConversationKey;
+            openConversationKey = null;
+            ArrayList<Conversation> conversations =
+                    buildConversations(loadNotifications());
+            for (int i = 0; i < conversations.size(); i++) {
+                if (conversations.get(i).key.equals(keyToReopen)) {
+                    showConversationDialog(conversations.get(i));
+                    break;
+                }
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (openConversationKey == null) {
+            if (searchInput != null) {
+                savedSearchQuery = searchInput.getText().toString();
+            }
+            if (chatsScrollView != null) {
+                savedListScrollY = chatsScrollView.getScrollY();
+            }
+        }
+        outState.putBoolean("settingsTab", settingsTabSelected);
+        outState.putString("filter", currentFilter);
+        outState.putString("search", savedSearchQuery);
+        outState.putInt("listScrollY", savedListScrollY);
+        outState.putString("openConversation", openConversationKey);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (openConversationKey != null) {
+            closeConversation();
+        } else if (settingsTabSelected) {
+            switchTab(false);
+        } else {
+            super.onBackPressed();
+        }
     }
 
     @Override
@@ -188,7 +252,7 @@ public class MainActivity extends Activity {
         snapshotBuilder.append(currentFilter).append("|");
         snapshotBuilder.append(accentColor).append("|");
         snapshotBuilder.append(discreetMode).append("|");
-        snapshotBuilder.append(loadConversationState().toString()).append("|");
+        snapshotBuilder.append(snapshotStateString()).append("|");
 
         for (NotificationItem item : items) {
             snapshotBuilder.append(item.key).append("|");
@@ -207,6 +271,86 @@ public class MainActivity extends Activity {
 
         lastRenderedSnapshot = snapshot;
         displayNotifications();
+        refreshOpenConversationIfNeeded(items);
+    }
+
+    // État local sans les brouillons : taper une réponse ne doit pas
+    // déclencher une reconstruction à chaque caractère.
+    private String snapshotStateString() {
+        try {
+            JSONObject all = loadConversationState();
+            java.util.Iterator<String> keys = all.keys();
+            while (keys.hasNext()) {
+                JSONObject state = all.optJSONObject(keys.next());
+                if (state != null) {
+                    state.remove("draft");
+                }
+            }
+            return all.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String conversationSignature(Conversation conversation) {
+        StringBuilder builder = new StringBuilder();
+        builder.append(displayName(conversation)).append("|");
+        builder.append(conversation.pinned).append("|");
+        builder.append(conversation.archived).append("|");
+        builder.append(accentColor).append("|");
+        builder.append(discreetMode).append("|");
+        for (int i = 0; i < conversation.items.size(); i++) {
+            NotificationItem item = conversation.items.get(i);
+            builder.append(item.key).append("|");
+            builder.append(item.message).append("|");
+            builder.append(item.time).append("|");
+            builder.append(
+                    WhatsAppNotificationListener.canReply(item.key)
+            ).append(";");
+        }
+        return builder.toString();
+    }
+
+    // Nouveau message pendant que la conversation est ouverte :
+    // on reconstruit les bulles sans perdre saisie ni focus.
+    private void refreshOpenConversationIfNeeded(
+            ArrayList<NotificationItem> items) {
+        if (openConversationKey == null) {
+            return;
+        }
+        ArrayList<Conversation> conversations = buildConversations(items);
+        Conversation updated = null;
+        for (int i = 0; i < conversations.size(); i++) {
+            if (conversations.get(i).key.equals(openConversationKey)) {
+                updated = conversations.get(i);
+                break;
+            }
+        }
+        if (updated == null) {
+            closeConversation();
+            return;
+        }
+        if (conversationSignature(updated)
+                .equals(lastConversationSignature)) {
+            return;
+        }
+        String preservedText = conversationReplyField == null
+                ? null : conversationReplyField.getText().toString();
+        boolean hadFocus = conversationReplyField != null
+                && conversationReplyField.hasFocus();
+        boolean wasAtBottom = true;
+        int scrollY = 0;
+        if (conversationBubbleScroll != null
+                && conversationBubbleScroll.getChildCount() > 0) {
+            scrollY = conversationBubbleScroll.getScrollY();
+            int contentHeight =
+                    conversationBubbleScroll.getChildAt(0).getHeight();
+            int visibleBottom = scrollY
+                    + conversationBubbleScroll.getHeight();
+            wasAtBottom = contentHeight - visibleBottom < dp(80);
+        }
+        showConversationDialog(updated, preservedText, hadFocus,
+                wasAtBottom, scrollY);
     }
 
     private void createInterface() {
@@ -316,6 +460,10 @@ public class MainActivity extends Activity {
         searchInput.setHint("Rechercher un contact ou un message...");
         searchInput.setTextSize(15);
         searchInput.setPadding(0, dp(8), dp(8), dp(8));
+        if (savedSearchQuery != null && !savedSearchQuery.isEmpty()) {
+            searchInput.setText(savedSearchQuery);
+            searchInput.setSelection(searchInput.getText().length());
+        }
 
         LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -323,7 +471,9 @@ public class MainActivity extends Activity {
 
         clearSearchBtn = makeText("X", 15, TEXT_SECONDARY, true);
         clearSearchBtn.setPadding(dp(8), dp(6), dp(8), dp(6));
-        clearSearchBtn.setVisibility(View.GONE);
+        clearSearchBtn.setVisibility(
+                savedSearchQuery != null && !savedSearchQuery.isEmpty()
+                        ? View.VISIBLE : View.GONE);
         clearSearchBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -379,6 +529,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
+                savedSearchQuery = s == null ? "" : s.toString();
                 clearSearchBtn.setVisibility(
                         s != null && s.length() > 0 ? View.VISIBLE : View.GONE);
                 lastRenderedSnapshot = "";
@@ -391,6 +542,7 @@ public class MainActivity extends Activity {
         });
 
         ScrollView chatsScroll = new ScrollView(this);
+        chatsScrollView = chatsScroll;
         notificationList = new LinearLayout(this);
         notificationList.setOrientation(LinearLayout.VERTICAL);
         notificationList.setPadding(0, 0, 0, dp(16));
@@ -488,6 +640,8 @@ public class MainActivity extends Activity {
 
         root.addView(bottomNav);
         setContentView(root);
+        root.requestApplyInsets();
+        switchTab(settingsTabSelected);
     }
 
     private ScrollView buildSettingsView() {
@@ -759,8 +913,15 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
+                    // Anti-cache : GitHub raw peut servir une ancienne
+                    // version du fichier pendant quelques minutes.
                     HttpURLConnection connection = (HttpURLConnection)
-                            new URL(UPDATE_INFO_URL).openConnection();
+                            new URL(UPDATE_INFO_URL + "?t="
+                                    + System.currentTimeMillis())
+                                    .openConnection();
+                    connection.setUseCaches(false);
+                    connection.setRequestProperty(
+                            "Cache-Control", "no-cache");
                     connection.setConnectTimeout(10000);
                     connection.setReadTimeout(10000);
                     BufferedReader reader = new BufferedReader(
@@ -1170,6 +1331,10 @@ public class MainActivity extends Activity {
     }
 
     private void switchTab(boolean toSettings) {
+        settingsTabSelected = toSettings;
+        if (chatsTabContainer == null || settingsTabContainer == null) {
+            return;
+        }
         chatsTabContainer.setVisibility(toSettings ? View.GONE : View.VISIBLE);
         settingsTabContainer.setVisibility(toSettings ? View.VISIBLE : View.GONE);
 
@@ -1464,6 +1629,24 @@ public class MainActivity extends Activity {
     }
 
     private void showConversationDialog(final Conversation conversation) {
+        showConversationDialog(conversation, null, false, true, 0);
+    }
+
+    private void showConversationDialog(final Conversation conversation,
+                                        String preservedText,
+                                        final boolean focusReply,
+                                        final boolean scrollToBottom,
+                                        final int preservedScrollY) {
+        if (openConversationKey == null) {
+            if (searchInput != null) {
+                savedSearchQuery = searchInput.getText().toString();
+            }
+            if (chatsScrollView != null) {
+                savedListScrollY = chatsScrollView.getScrollY();
+            }
+        }
+        openConversationKey = conversation.key;
+        lastConversationSignature = conversationSignature(conversation);
         final NotificationItem replyTarget = findReplyTarget(conversation);
         final boolean canReplyNow = replyTarget != null;
 
@@ -1471,6 +1654,20 @@ public class MainActivity extends Activity {
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(dp(16), dp(16), dp(16), dp(14));
         container.setBackground(roundBox(BG_DARK, 22));
+        // Barres système et clavier : en-tête sous la barre de statut,
+        // saisie au-dessus de la barre gestuelle / du clavier.
+        container.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(
+                            View v, WindowInsets insets) {
+                        v.setPadding(dp(16),
+                                dp(16) + insets.getSystemWindowInsetTop(),
+                                dp(16),
+                                dp(14) + insets.getSystemWindowInsetBottom());
+                        return insets;
+                    }
+                });
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
@@ -1552,7 +1749,8 @@ public class MainActivity extends Activity {
             bubbles.addView(bubble, bubbleLp);
         }
 
-        ScrollView bubbleScroll = new ScrollView(this);
+        final ScrollView bubbleScroll = new ScrollView(this);
+        conversationBubbleScroll = bubbleScroll;
         bubbleScroll.addView(bubbles);
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
@@ -1561,7 +1759,11 @@ public class MainActivity extends Activity {
         bubbleScroll.post(new Runnable() {
             @Override
             public void run() {
-                bubbleScroll.fullScroll(View.FOCUS_DOWN);
+                if (scrollToBottom) {
+                    bubbleScroll.fullScroll(View.FOCUS_DOWN);
+                } else {
+                    bubbleScroll.scrollTo(0, preservedScrollY);
+                }
             }
         });
 
@@ -1573,6 +1775,7 @@ public class MainActivity extends Activity {
             templatesScroll.addView(templates);
 
             final EditText replyField = new EditText(this);
+            conversationReplyField = replyField;
             replyField.setHint("Écris ta réponse...");
             replyField.setEnabled(true);
             replyField.setFocusable(true);
@@ -1583,7 +1786,9 @@ public class MainActivity extends Activity {
             replyField.setMaxLines(4);
             replyField.setBackground(roundBox(SURFACE_DARK, 22));
             replyField.setPadding(dp(16), dp(10), dp(16), dp(10));
-            String draft = stateString(conversation, "draft", "");
+            String draft = preservedText != null
+                    ? preservedText
+                    : stateString(conversation, "draft", "");
             if (!draft.isEmpty()) {
                 replyField.setText(draft);
                 replyField.setSelection(replyField.getText().length());
@@ -1677,7 +1882,10 @@ public class MainActivity extends Activity {
                                 buildConversations(loadNotifications());
                         for (int i = 0; i < updated.size(); i++) {
                             if (updated.get(i).key.equals(conversation.key)) {
-                                showConversationDialog(updated.get(i));
+                                // Focus et clavier conservés pour
+                                // enchaîner les réponses.
+                                showConversationDialog(updated.get(i),
+                                        "", true, true, 0);
                                 break;
                             }
                         }
@@ -1688,6 +1896,7 @@ public class MainActivity extends Activity {
                     dp(48), dp(48)));
             add(container, replyRow, 12);
         } else {
+            conversationReplyField = null;
             TextView expiredNote = makeText(
                     "Notification fermée — passe sur WhatsApp pour répondre.",
                     12, TEXT_SECONDARY, false);
@@ -1705,7 +1914,6 @@ public class MainActivity extends Activity {
         openBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                closeConversation();
                 openWhatsApp(conversation.packageName);
             }
         });
@@ -1721,7 +1929,6 @@ public class MainActivity extends Activity {
         menuBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                closeConversation();
                 showConversationMenu(conversation);
             }
         });
@@ -1733,15 +1940,47 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(container);
+        container.requestApplyInsets();
+
+        if (focusReply && conversationReplyField != null) {
+            final EditText fieldToFocus = conversationReplyField;
+            fieldToFocus.requestFocus();
+            fieldToFocus.post(new Runnable() {
+                @Override
+                public void run() {
+                    fieldToFocus.requestFocus();
+                    InputMethodManager imm = (InputMethodManager)
+                            getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(fieldToFocus,
+                                InputMethodManager.SHOW_IMPLICIT);
+                    }
+                }
+            });
+        }
 
         markConversationRead(conversation);
     }
 
     private void closeConversation() {
+        openConversationKey = null;
+        lastConversationSignature = "";
+        conversationReplyField = null;
+        conversationBubbleScroll = null;
         createInterface();
         lastRenderedSnapshot = "";
         refreshIfChanged();
         updatePermission();
+        if (chatsScrollView != null) {
+            final ScrollView scrollToRestore = chatsScrollView;
+            final int scrollY = savedListScrollY;
+            scrollToRestore.post(new Runnable() {
+                @Override
+                public void run() {
+                    scrollToRestore.scrollTo(0, scrollY);
+                }
+            });
+        }
     }
 
     private void showConversationMenu(final Conversation conversation) {
