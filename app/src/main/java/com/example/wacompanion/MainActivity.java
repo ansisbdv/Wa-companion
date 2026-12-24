@@ -5159,12 +5159,10 @@ public class MainActivity extends Activity {
         String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
         Uri stream = null;
         try {
-            Object extra = intent.getParcelableExtra(
+            stream = (Uri) intent.getParcelableExtra(
                     Intent.EXTRA_STREAM);
-            if (extra instanceof Uri) {
-                stream = (Uri) extra;
-            }
         } catch (Exception ignored) {
+            stream = null;
         }
         if (stream == null && Intent.ACTION_VIEW.equals(action)) {
             stream = intent.getData();

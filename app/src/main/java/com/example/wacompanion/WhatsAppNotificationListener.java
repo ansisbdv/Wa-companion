@@ -771,9 +771,7 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
                     extracted.time = message.getTimestamp() > 0
                             ? message.getTimestamp() : postTime;
                     Object senderPerson = senderPerson(message);
-                    CharSequence sender = message.getSender();
-                    String senderName = sender == null
-                            ? "" : sender.toString().trim();
+                    String senderName = senderName(message);
                     if (senderName.isEmpty()) {
                         senderName = personName(senderPerson);
                     }
@@ -813,6 +811,20 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
             }
         }
         return null;
+    }
+
+    // Nom d'expéditeur du message, via réflexion :
+    // getSender() est déprécié depuis Android 9.
+    private String senderName(
+            Notification.MessagingStyle.Message message) {
+        try {
+            Method getSender = message.getClass()
+                    .getMethod("getSender");
+            Object sender = getSender.invoke(message);
+            return sender == null ? "" : sender.toString().trim();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private Object senderPerson(

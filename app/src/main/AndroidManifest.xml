@@ -29,13 +29,12 @@
             </intent-filter>
             <!-- Recevoir un export de discussion WhatsApp depuis
                  le menu Partager (fichier .txt/.zip ou texte). -->
-            <intent-filter android:label="Importer dans WA Companion">
+            <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
                 <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
