@@ -31,6 +31,7 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -78,6 +79,14 @@ public class MainActivity extends Activity {
     private static final String WA_BOT_XP = "wa_bot_xp";
     private static final String WA_BOT_LAST_RESPONSE =
             "wa_bot_last_response";
+    // Cerveau WA-Bot v2 : conversation en bulles, question en
+    // attente (oui/non), chips proposées et phrases incomprises.
+    // Tout reste local, borné, sans contenu WhatsApp.
+    private static final String WA_BOT_CHAT = "wa_bot_chat";
+    private static final String WA_BOT_PENDING = "wa_bot_pending";
+    private static final String WA_BOT_CHIPS = "wa_bot_chips";
+    private static final String WA_BOT_UNKNOWN = "wa_bot_unknown";
+    private static final String WA_BOT_VARIANT = "wa_bot_variant";
     private static final int BOT_BG = Color.rgb(16, 12, 34);
     private static final int BOT_SURFACE = Color.rgb(34, 27, 64);
     private static final int BOT_ACCENT = Color.rgb(0, 229, 255);
@@ -132,6 +141,11 @@ public class MainActivity extends Activity {
     private String openConversationKey = null;
     private String lastConversationSignature = "";
     private EditText conversationReplyField;
+    private ScrollView botScrollView;
+    private View botChatCardView;
+    private EditText botCommandInputView;
+    private String botDraftText = "";
+    private boolean botFocusInput = false;
     private ScrollView conversationBubbleScroll;
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
@@ -701,6 +715,10 @@ public class MainActivity extends Activity {
         if (botTabContainer == null) {
             return;
         }
+        if (botCommandInputView != null
+                && botCommandInputView.hasFocus()) {
+            botFocusInput = true;
+        }
         botTabContainer.removeAllViews();
 
         ArrayList<NotificationItem> items = loadNotifications();
@@ -747,6 +765,7 @@ public class MainActivity extends Activity {
         logBotObservation(observation);
 
         ScrollView scroll = new ScrollView(this);
+        botScrollView = scroll;
         scroll.setBackgroundColor(BOT_BG);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -791,6 +810,7 @@ public class MainActivity extends Activity {
                         + "Aucune conversation n'est envoyée sur internet.",
                 12, TEXT_SECONDARY, false), 0);
         add(page, hero, 16);
+        add(page, buildBotChatCard(todoCount, duplicateCount), 16);
 
         int healthScore = botHealthScore(permissionEnabled, todoCount,
                 duplicateCount, bigBubbles, autoBackupTime);
@@ -869,44 +889,14 @@ public class MainActivity extends Activity {
                         gainBotXp(2);
                         logBotObservation(
                                 "Conseil demandé par Vioue.");
+                        setBotResponse("💡 " + currentBotAdvice());
+                        botFocusInput = true;
                         rebuildBotView();
                     }
                 }), new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         add(page, adviceCard, 16);
 
-        LinearLayout commandCard = botCard();
-        add(commandCard, makeText(
-                "Donne-moi un ordre", 16, TEXT_PRIMARY, true), 6);
-        add(commandCard, makeText(
-                "Écris par exemple : aide, stats, à répondre, "
-                        + "nettoyer, sauvegarde, mise à jour, discret, "
-                        + "conseil, santé.",
-                12, TEXT_SECONDARY, false), 10);
-        final EditText commandInput = new EditText(this);
-        commandInput.setSingleLine(true);
-        commandInput.setHint("Ordre pour WA-Bot...");
-        commandInput.setTextColor(TEXT_PRIMARY);
-        commandInput.setHintTextColor(TEXT_SECONDARY);
-        commandInput.setBackground(roundBox(BOT_BG, 14));
-        commandInput.setPadding(dp(14), dp(10), dp(14), dp(10));
-        add(commandCard, commandInput, 10);
-        commandCard.addView(botButton("Exécuter", true,
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        runBotCommand(
-                                commandInput.getText().toString());
-                    }
-                }), new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-        String lastResponse = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getString(WA_BOT_LAST_RESPONSE, "");
-        if (lastResponse != null && !lastResponse.isEmpty()) {
-            add(commandCard, makeText("🤖 " + lastResponse, 14,
-                    BOT_ACCENT, false), 0);
-        }
-        add(page, commandCard, 16);
 
         LinearLayout ideas = botCard();
         add(ideas, makeText(
@@ -1105,6 +1095,242 @@ public class MainActivity extends Activity {
                         + "de tes messages.",
                 12, TEXT_SECONDARY, false), 0);
         add(page, journal, 0);
+
+        if (botFocusInput) {
+            botFocusInput = false;
+            final ScrollView scrollRef = botScrollView;
+            final View chatRef = botChatCardView;
+            final EditText inputRef = botCommandInputView;
+            if (scrollRef != null && chatRef != null) {
+                scrollRef.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        scrollRef.smoothScrollTo(0,
+                                Math.max(0, chatRef.getTop() - dp(8)));
+                        if (inputRef != null) {
+                            inputRef.requestFocus();
+                            inputRef.setSelection(
+                                    inputRef.getText().length());
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // ---------- Conversation WA-Bot en bulles ----------
+    private LinearLayout buildBotChatCard(int todoCount,
+                                          int duplicateCount) {
+        LinearLayout card = botCard();
+        botChatCardView = card;
+        add(card, makeText("Discute avec WA-Bot", 16,
+                TEXT_PRIMARY, true), 4);
+        add(card, makeText(
+                "Parle-moi normalement, en français : "
+                        + "« qui attend depuis le plus longtemps ? », "
+                        + "« fais un résumé », « cherche maman », "
+                        + "« raconte une blague »...",
+                12, TEXT_SECONDARY, false), 12);
+
+        JSONArray chat = loadBotChat();
+        if (chat.length() == 0) {
+            appendBotChat("bot", "Salut Vioue ! 🤖 Moi c'est WA-Bot, "
+                    + "la mini IA locale de WA Companion. Demande-moi "
+                    + "un résumé, qui attend une réponse, un conseil, "
+                    + "ou écris « que sais-tu faire ? ».");
+            chat = loadBotChat();
+        }
+        int first = Math.max(0, chat.length() - 30);
+        for (int i = first; i < chat.length(); i++) {
+            JSONObject entry = chat.optJSONObject(i);
+            if (entry == null) continue;
+            boolean fromUser = "user".equals(entry.optString("who", ""));
+            String text = entry.optString("text", "");
+            if (text.isEmpty()) continue;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(fromUser ? Gravity.END : Gravity.START);
+            TextView bubble = makeText(
+                    (fromUser ? "" : "🤖 ") + text, 14,
+                    fromUser ? Color.BLACK : TEXT_PRIMARY, false);
+            bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
+            bubble.setBackground(roundBox(
+                    fromUser ? BOT_ACCENT : BOT_BG, 16));
+            LinearLayout.LayoutParams bubbleLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (fromUser) {
+                bubbleLp.leftMargin = dp(48);
+            } else {
+                bubbleLp.rightMargin = dp(48);
+            }
+            row.addView(bubble, bubbleLp);
+            add(card, row, 8);
+        }
+
+        // Chips de suggestions tapables (contextuelles ou de repli).
+        ArrayList<String> chips = loadBotChips();
+        if (chips.isEmpty()) {
+            if (todoCount > 0) {
+                chips.add("Qui attend depuis le plus longtemps ?");
+            }
+            if (duplicateCount > 0) {
+                chips.add("Combien de doublons ?");
+            }
+            chips.add("Fais-moi un résumé");
+            chips.add("Santé de l'app");
+            chips.add("Un conseil");
+            chips.add("Que sais-tu faire ?");
+            chips.add("Raconte une blague");
+        }
+        HorizontalScrollView chipsScroll =
+                new HorizontalScrollView(this);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout chipsRow = new LinearLayout(this);
+        chipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < chips.size(); i++) {
+            final String chipText = chips.get(i);
+            TextView chip = makeText(chipText, 13, BOT_ACCENT, true);
+            chip.setPadding(dp(14), dp(10), dp(14), dp(10));
+            chip.setMinHeight(dp(48));
+            chip.setGravity(Gravity.CENTER);
+            chip.setBackground(roundBox(BOT_BG, 18));
+            chip.setContentDescription("Demander à WA-Bot : " + chipText);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    runBotCommand(chipText);
+                }
+            });
+            LinearLayout.LayoutParams chipLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipLp.rightMargin = dp(8);
+            chipsRow.addView(chip, chipLp);
+        }
+        chipsScroll.addView(chipsRow);
+        add(card, chipsScroll, 10);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText commandInput = new EditText(this);
+        botCommandInputView = commandInput;
+        commandInput.setSingleLine(true);
+        commandInput.setHint("Écris à WA-Bot...");
+        commandInput.setTextColor(TEXT_PRIMARY);
+        commandInput.setHintTextColor(TEXT_SECONDARY);
+        commandInput.setBackground(roundBox(BOT_BG, 14));
+        commandInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        commandInput.setMinHeight(dp(48));
+        if (botDraftText != null && !botDraftText.isEmpty()) {
+            commandInput.setText(botDraftText);
+            commandInput.setSelection(botDraftText.length());
+        }
+        commandInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a,
+                                          int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a,
+                                      int b, int c) {
+                botDraftText = s == null ? "" : s.toString();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        commandInput.setOnEditorActionListener(
+                new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v, int actionId,
+                                                  KeyEvent event) {
+                        runBotCommand(commandInput.getText().toString());
+                        return true;
+                    }
+                });
+        inputRow.addView(commandInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button send = botButton("Envoyer", true,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        runBotCommand(commandInput.getText().toString());
+                    }
+                });
+        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        sendLp.leftMargin = dp(8);
+        inputRow.addView(send, sendLp);
+        add(card, inputRow, 0);
+        return card;
+    }
+
+    private JSONArray loadBotChat() {
+        try {
+            return new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString(WA_BOT_CHAT, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void appendBotChat(String who, String text) {
+        try {
+            JSONArray chat = loadBotChat();
+            JSONObject entry = new JSONObject();
+            entry.put("who", who);
+            entry.put("text", text);
+            entry.put("time", System.currentTimeMillis());
+            chat.put(entry);
+            JSONArray trimmed = new JSONArray();
+            int first = Math.max(0, chat.length() - 60);
+            for (int i = first; i < chat.length(); i++) {
+                trimmed.put(chat.optJSONObject(i));
+            }
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(WA_BOT_CHAT, trimmed.toString())
+                    .apply();
+        } catch (Exception e) {
+            // Conversation WA-Bot facultative.
+        }
+    }
+
+    private ArrayList<String> loadBotChips() {
+        ArrayList<String> chips = new ArrayList<String>();
+        try {
+            JSONArray saved = new JSONArray(
+                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                            .getString(WA_BOT_CHIPS, "[]"));
+            for (int i = 0; i < saved.length() && chips.size() < 5; i++) {
+                String chip = saved.optString(i, "");
+                if (!chip.isEmpty()) chips.add(chip);
+            }
+        } catch (Exception e) {
+            // Chips facultatives.
+        }
+        return chips;
+    }
+
+    private void saveBotChips(String[] chips) {
+        try {
+            JSONArray saved = new JSONArray();
+            if (chips != null) {
+                for (int i = 0; i < chips.length; i++) {
+                    saved.put(chips[i]);
+                }
+            }
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(WA_BOT_CHIPS, saved.toString())
+                    .apply();
+        } catch (Exception e) {
+            // Chips facultatives.
+        }
     }
 
     private int botHealthScore(boolean permissionEnabled, int todoCount,
@@ -1135,127 +1361,926 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(WA_BOT_LAST_RESPONSE, response)
                 .apply();
+        appendBotChat("bot", response);
+    }
+
+    private void botSay(String response) {
+        setBotResponse(response);
+        botFocusInput = true;
+        rebuildBotView();
+    }
+
+    // ---------- Cerveau WA-Bot v2 ----------
+    // Compréhension du français courant par règles locales :
+    // synonymes, accents et fautes simples tolérés, réponses
+    // variées, question en attente (oui/non) et repli intelligent.
+    // Aucune donnée ne quitte le téléphone.
+    private String normalizeBot(String value) {
+        String text = normalizeForSearch(value == null ? "" : value);
+        text = text.replace("œ", "oe").replace("æ", "ae");
+        text = text.replaceAll("[^a-z0-9 ]", " ");
+        return text.replaceAll(" +", " ").trim();
+    }
+
+    private boolean hasAny(String command, String... needles) {
+        for (int i = 0; i < needles.length; i++) {
+            if (command.contains(needles[i])) return true;
+        }
+        return false;
+    }
+
+    private boolean botWord(String command, String word) {
+        return (" " + command + " ").contains(" " + word + " ");
+    }
+
+    private String pickBot(String... variants) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int index = prefs.getInt(WA_BOT_VARIANT, 0);
+        prefs.edit().putInt(WA_BOT_VARIANT, index + 1).apply();
+        return variants[Math.abs(index) % variants.length];
+    }
+
+    private String pluralBot(int count, String singular, String plural) {
+        return count + " " + (count > 1 ? plural : singular);
+    }
+
+    // Compteurs : 0 conversations, 1 éléments, 2 à répondre,
+    // 3 groupes, 4 archivées, 5 épinglées, 6 réponses locales,
+    // 7 grosses bulles, 8 doublons, 9 éléments du jour.
+    private int[] botCounts() {
+        ArrayList<NotificationItem> items = loadNotifications();
+        ArrayList<Conversation> conversations = buildConversations(items);
+        int[] counts = new int[10];
+        counts[0] = conversations.size();
+        counts[1] = items.size();
+        Calendar midnight = Calendar.getInstance();
+        midnight.set(Calendar.HOUR_OF_DAY, 0);
+        midnight.set(Calendar.MINUTE, 0);
+        midnight.set(Calendar.SECOND, 0);
+        midnight.set(Calendar.MILLISECOND, 0);
+        for (int i = 0; i < conversations.size(); i++) {
+            Conversation c = conversations.get(i);
+            if (c.todo && !c.archived) counts[2]++;
+            if (isGroup(c)) counts[3]++;
+            if (c.archived) counts[4]++;
+            if (c.pinned) counts[5]++;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            NotificationItem item = items.get(i);
+            if (isOwn(item)) counts[6]++;
+            if (item.message.length() > 500
+                    || countLines(item.message) >= 4) counts[7]++;
+            if (item.time >= midnight.getTimeInMillis()) counts[9]++;
+        }
+        counts[8] = countExactDuplicates(items);
+        return counts;
+    }
+
+    private Conversation oldestTodoConversation() {
+        ArrayList<Conversation> conversations =
+                buildConversations(loadNotifications());
+        Conversation oldest = null;
+        for (int i = 0; i < conversations.size(); i++) {
+            Conversation c = conversations.get(i);
+            if (c.todo && !c.archived
+                    && (oldest == null
+                            || c.latest.time < oldest.latest.time)) {
+                oldest = c;
+            }
+        }
+        return oldest;
+    }
+
+    private int botHealthNow(int[] counts) {
+        return botHealthScore(hasNotificationAccess(), counts[2],
+                counts[8], counts[7],
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getLong(AUTO_BACKUP_TIME, 0));
+    }
+
+    private void setBotPending(String action) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(WA_BOT_PENDING, action == null ? "" : action)
+                .apply();
+    }
+
+    private String botPending() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString(WA_BOT_PENDING, "");
+    }
+
+    private void openBotFilter(String filter, String message) {
+        setBotResponse(message);
+        currentFilter = filter;
+        switchTab(0);
+        lastRenderedSnapshot = "";
+        refreshIfChanged();
+    }
+
+    private void setDiscreetFromBot(boolean enabled, String message) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean("discreet_mode", enabled).apply();
+        discreetMode = enabled;
+        gainBotXp(5);
+        logBotObservation(enabled
+                ? "Mode discret activé à la demande de Vioue."
+                : "Mode discret désactivé à la demande de Vioue.");
+        setBotResponse(message);
+        recreate();
+    }
+
+    private boolean executeBotPending(String action) {
+        if ("clean".equals(action)) {
+            botSay("D'accord, je te demande confirmation avant "
+                    + "de retirer les doublons.");
+            confirmCleanDuplicates();
+            return true;
+        }
+        if ("read".equals(action)) {
+            botSay("D'accord, confirmation d'abord, ensuite je "
+                    + "marque tout comme lu.");
+            confirmBotGroupAction("read");
+            return true;
+        }
+        if ("archive".equals(action)) {
+            botSay("D'accord, confirmation d'abord, ensuite "
+                    + "j'archive les anciennes conversations lues.");
+            confirmBotGroupAction("archive");
+            return true;
+        }
+        if ("todo".equals(action)) {
+            openBotFilter("todo",
+                    "Je t'ouvre les conversations à répondre.");
+            return true;
+        }
+        if ("update".equals(action)) {
+            botSay("Je vérifie si une nouvelle version est "
+                    + "disponible.");
+            checkForUpdate();
+            return true;
+        }
+        if ("export".equals(action)) {
+            botSay("Je t'ouvre l'export de ta mémoire locale, "
+                    + "à garder dans tes notes.");
+            exportLocalMemory();
+            return true;
+        }
+        if ("discreet".equals(action)) {
+            setDiscreetFromBot(!discreetMode, !discreetMode
+                    ? "Mode discret activé : les aperçus sont masqués."
+                    : "Mode discret désactivé : les aperçus reviennent.");
+            return true;
+        }
+        if ("advice".equals(action)) {
+            botSay("💡 " + currentBotAdvice());
+            return true;
+        }
+        if ("whatsapp".equals(action)) {
+            botSay("J'ouvre WhatsApp.");
+            openWhatsApp();
+            return true;
+        }
+        return false;
+    }
+
+    private void logBotUnknown(String phrase) {
+        try {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            JSONArray unknown = new JSONArray(
+                    prefs.getString(WA_BOT_UNKNOWN, "[]"));
+            JSONArray updated = new JSONArray();
+            String trimmed = phrase.trim();
+            if (trimmed.length() > 120) {
+                trimmed = trimmed.substring(0, 120);
+            }
+            updated.put(trimmed);
+            for (int i = 0; i < unknown.length()
+                    && updated.length() < 20; i++) {
+                updated.put(unknown.optString(i, ""));
+            }
+            prefs.edit().putString(WA_BOT_UNKNOWN, updated.toString())
+                    .apply();
+            logBotObservation("Phrase incomprise journalisée "
+                    + "localement pour m'améliorer.");
+        } catch (Exception e) {
+            // Journal des incompris facultatif.
+        }
     }
 
     private void runBotCommand(String rawCommand) {
-        String command = normalizeForSearch(
-                rawCommand == null ? "" : rawCommand);
+        String raw = rawCommand == null ? "" : rawCommand.trim();
+        String command = normalizeBot(raw);
+        botDraftText = "";
         if (command.isEmpty()) {
-            setBotResponse("Écris un ordre, par exemple : aide.");
-            rebuildBotView();
+            botSay(pickBot(
+                    "Je t'écoute, Vioue. Écris-moi quelque chose, "
+                            + "par exemple « fais un résumé ».",
+                    "Dis-moi tout : un résumé, un conseil, "
+                            + "une blague ?"));
             return;
         }
+        appendBotChat("user", raw);
         gainBotXp(1);
-        logBotObservation("Ordre reçu : " + command + ".");
+        saveBotChips(null);
+        int[] counts = botCounts();
+        String pending = botPending();
 
-        if (command.contains("aide") || command.contains("help")) {
-            setBotResponse("Je comprends : stats, à répondre, nettoyer, "
-                    + "sauvegarde, mise à jour, discret, conseil, santé, "
-                    + "tout lu, archiver anciennes.");
-            rebuildBotView();
-        } else if (command.contains("stats")
-                || command.contains("statistique")) {
-            ArrayList<NotificationItem> items = loadNotifications();
-            ArrayList<Conversation> conversations =
-                    buildConversations(items);
-            int todo = 0;
-            for (int i = 0; i < conversations.size(); i++) {
-                if (conversations.get(i).todo
-                        && !conversations.get(i).archived) todo++;
+        // Oui / non en réponse à ma dernière question.
+        boolean yes = botWord(command, "oui") || botWord(command, "ok")
+                || command.startsWith("d accord")
+                || command.startsWith("vas y")
+                || command.startsWith("allez")
+                || command.startsWith("bien sur")
+                || command.startsWith("avec plaisir")
+                || command.startsWith("pourquoi pas");
+        boolean no = botWord(command, "non")
+                || command.startsWith("pas maintenant")
+                || command.startsWith("plus tard")
+                || command.startsWith("laisse tomber")
+                || command.startsWith("annule");
+        if ((yes || no) && pending != null && !pending.isEmpty()
+                && command.length() <= 24) {
+            setBotPending("");
+            if (no) {
+                botSay(pickBot(
+                        "Pas de souci, on laisse ça pour plus tard.",
+                        "Compris, je ne touche à rien. "
+                                + "Autre chose ?"));
+                return;
             }
-            setBotResponse(conversations.size() + " conversations, "
-                    + items.size() + " éléments, " + todo
-                    + " à répondre. Version " + installedVersionName()
-                    + ".");
-            rebuildBotView();
-        } else if (command.contains("sante")
-                || command.contains("score")) {
-            ArrayList<NotificationItem> items = loadNotifications();
-            ArrayList<Conversation> conversations =
-                    buildConversations(items);
-            int todo = 0;
-            int big = 0;
-            for (int i = 0; i < conversations.size(); i++) {
-                if (conversations.get(i).todo
-                        && !conversations.get(i).archived) todo++;
+            if (executeBotPending(pending)) {
+                return;
             }
-            for (int i = 0; i < items.size(); i++) {
-                if (items.get(i).message.length() > 500
-                        || countLines(items.get(i).message) >= 4) big++;
+        }
+        setBotPending("");
+
+        // Salutations et petite conversation.
+        if (hasAny(command, "bonjour", "bonsoir", "salut", "coucou",
+                "hello", "wesh") || botWord(command, "yo")
+                || botWord(command, "hey")) {
+            String extra = counts[2] > 0
+                    ? " Tu as " + pluralBot(counts[2],
+                            "conversation à répondre",
+                            "conversations à répondre") + "."
+                    : " Tout est à jour de ton côté.";
+            botSay(pickBot(
+                    "Salut Vioue ! 🤖" + extra,
+                    "Bonjour Vioue ! Prêt à améliorer WA Companion ?"
+                            + extra,
+                    "Coucou ! Je veille sur tes conversations."
+                            + extra));
+            return;
+        }
+        if (hasAny(command, "ca va", "comment vas tu",
+                "comment tu vas", "la forme", "tu vas bien",
+                "quoi de beau")) {
+            botSay(counts[2] >= 5
+                    ? "Je suis un peu débordé : " + counts[2]
+                            + " conversations attendent une réponse. "
+                            + "Mais je tiens le coup, Vioue !"
+                    : pickBot(
+                            "Je vais très bien, merci ! Mes circuits "
+                                    + "sont au vert et ta santé d'app "
+                                    + "est à " + botHealthNow(counts)
+                                    + "/100.",
+                            "Au top ! Et toi, Vioue ? Je peux te "
+                                    + "faire un résumé si tu veux."));
+            return;
+        }
+        if (hasAny(command, "merci", "super merci", "genial merci")) {
+            botSay(pickBot(
+                    "Avec plaisir, Vioue ! C'est pour ça que "
+                            + "j'existe. 🤖",
+                    "De rien ! Tu me fais gagner de l'XP à chaque "
+                            + "conseil suivi.",
+                    "Merci à toi de me faire confiance."));
+            return;
+        }
+        if (hasAny(command, "au revoir", "bonne nuit", "a plus",
+                "a demain", "bye", "je pars", "bonne journee")) {
+            botSay(pickBot(
+                    "À bientôt Vioue ! Je continue de veiller sur "
+                            + "tes conversations. 🤖",
+                    "Bonne continuation ! Reviens quand tu veux, "
+                            + "je ne dors jamais vraiment."));
+            return;
+        }
+        if (hasAny(command, "blague", "fais moi rire", "rigole",
+                "drole", "humour")) {
+            botSay(pickBot(
+                    "Pourquoi les robots ne prennent-ils jamais "
+                            + "de café ? Parce qu'ils préfèrent les "
+                            + "mises à jour. ☕🤖",
+                    "Que dit un message WhatsApp à un autre ? "
+                            + "« On se retrouve dans les notifications. »",
+                    "Pourquoi WA-Bot ne se perd-il jamais ? "
+                            + "Parce qu'il suit toujours le fil... "
+                            + "de discussion.",
+                    "Quel est le comble pour une mini IA locale ? "
+                            + "Avoir peur de sortir de l'application."));
+            return;
+        }
+        if (hasAny(command, "qui es tu", "ton nom", "tu t appelles",
+                "c est quoi ton nom", "presente toi")) {
+            botSay("Je suis WA-Bot 🤖, la mini IA faite de code "
+                    + "que tu as nommée. Je vis dans WA Companion, "
+                    + "je réfléchis en local sur ton téléphone et "
+                    + "mon but est d'améliorer l'application.");
+            return;
+        }
+        if (hasAny(command, "vraie ia", "vrai ia", "intelligence "
+                + "artificielle", "chatgpt", "tu es intelligent",
+                "tu reflechis vraiment")) {
+            botSay("Honnêtement ? Je suis une mini IA par règles : "
+                    + "du code Java qui observe tes compteurs, "
+                    + "comprend tes phrases et décide quoi proposer. "
+                    + "Pas de gros modèle, pas de serveur, aucune "
+                    + "conversation envoyée sur internet. Petit, "
+                    + "mais 100 % à toi.");
+            return;
+        }
+        if (hasAny(command, "pourquoi tu existes", "ton but",
+                "a quoi tu sers", "ta mission", "pourquoi tu es la")) {
+            botSay("Mon but est simple, Vioue : améliorer "
+                    + "WA Companion en permanence et t'aider à ne "
+                    + "rien laisser traîner — réponses en attente, "
+                    + "doublons, sauvegardes, mises à jour.");
+            return;
+        }
+        if (hasAny(command, "qui t a cree", "qui t a fait",
+                "ton createur", "qui t a programme")) {
+            botSay("C'est toi qui m'as demandé, Vioue, et Muse "
+                    + "m'a codé dans WA Companion. Tu m'as même "
+                    + "choisi mon nom : WA-Bot. 🤖");
+            return;
+        }
+        if (hasAny(command, "ton age", "quel age", "tu as quel age")) {
+            botSay("Je suis né avec la version 1.5 de WA Companion, "
+                    + "le 24 décembre 2026. Je grandis à chaque "
+                    + "mise à jour — et à chaque conseil que tu suis.");
+            return;
+        }
+        if (hasAny(command, "tu dors", "tu es fatigue", "fatigue")) {
+            botSay("Jamais fatigué : je veille sur tes notifications "
+                    + "même quand tu dors. Toi, en revanche, pense "
+                    + "à te reposer, Vioue.");
+            return;
+        }
+        if (hasAny(command, "meteo", "quel temps", "il pleut")) {
+            botSay("Je n'ai pas accès à la météo : je vis en local, "
+                    + "sans internet. En revanche je connais par "
+                    + "cœur l'état de tes conversations !");
+            return;
+        }
+
+        // Heure, date, niveau, version.
+        if (hasAny(command, "quelle heure", "l heure", "heure il est")) {
+            botSay("Il est " + new SimpleDateFormat("HH:mm",
+                    Locale.FRENCH).format(new Date()) + ", Vioue.");
+            return;
+        }
+        if (hasAny(command, "quel jour", "quelle date", "on est le",
+                "date d aujourd hui", "jour sommes")) {
+            botSay("Nous sommes le " + new SimpleDateFormat(
+                    "EEEE d MMMM yyyy", Locale.FRENCH)
+                    .format(new Date()) + ".");
+            return;
+        }
+        if (hasAny(command, "ton niveau", "niveau", "ton xp",
+                "experience", "tes points", "combien d xp")) {
+            int xp = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getInt(WA_BOT_XP, 0);
+            botSay("Je suis niveau " + (xp / 50 + 1) + " avec " + xp
+                    + " XP. Encore " + (50 - (xp % 50))
+                    + " XP avant le niveau " + (xp / 50 + 2)
+                    + ". Suis mes conseils pour me faire grandir !");
+            return;
+        }
+
+        // Aide et capacités.
+        if (hasAny(command, "que sais tu faire", "tu sais faire quoi",
+                "tes capacites", "tes fonctions", "commandes",
+                "aide", "help", "que peux tu faire",
+                "tu peux faire quoi")) {
+            botSay("Je sais discuter et agir, en local :\n"
+                    + "• « fais un résumé », « qui attend depuis le "
+                    + "plus longtemps ? »\n"
+                    + "• « combien de groupes / archivées / "
+                    + "épinglées / à répondre ? »\n"
+                    + "• « cherche <mot> », « ouvre les groupes », "
+                    + "« ouvre WhatsApp »\n"
+                    + "• « nettoie les doublons », « tout marquer "
+                    + "lu », « archive les anciennes »\n"
+                    + "• « sauvegarde », « mise à jour », « active "
+                    + "le mode discret »\n"
+                    + "• « santé de l'app », « un conseil », "
+                    + "« une idée d'amélioration », « blague »\n"
+                    + "Parle-moi normalement, je comprends les "
+                    + "formulations courantes.");
+            return;
+        }
+
+        // Idées d'amélioration de l'application.
+        if (hasAny(command, "ameliore", "amelioration", "idee",
+                "nouvelle fonction", "fonctionnalite",
+                "quoi de neuf a venir", "prochaine version")) {
+            String idea = pickBot(
+                    "Séparer les grosses bulles multi-lignes en "
+                            + "messages distincts, pour relire les "
+                            + "groupes sans pavés.",
+                    "Des rappels doux « à répondre plus tard » "
+                            + "pour les conversations importantes.",
+                    "Un widget « À répondre » sur l'écran "
+                            + "d'accueil, avec le compteur exact.",
+                    "Exporter une discussion en texte propre, "
+                            + "à garder ou partager.",
+                    "Des séparateurs de dates dans les bulles : "
+                            + "Aujourd'hui, Hier, puis la date.",
+                    "Tes propres modèles de réponse, en plus des "
+                            + "modèles intégrés.");
+            setBotPending("advice");
+            botSay("💡 Idée d'amélioration : " + idea
+                    + " C'est dans la feuille de route de "
+                    + "WA Companion. Tu veux aussi un conseil "
+                    + "d'usage tout de suite ?");
+            return;
+        }
+
+        // Recherche dans les messages.
+        if (hasAny(command, "cherche ", "recherche ", "rechercher ",
+                "trouve ", "search ") || command.equals("cherche")
+                || command.equals("recherche")) {
+            String term = command;
+            String[] prefixes = new String[]{"cherche ", "recherche ",
+                    "rechercher ", "trouve ", "search ",
+                    "cherche", "recherche"};
+            for (int i = 0; i < prefixes.length; i++) {
+                if (term.startsWith(prefixes[i])) {
+                    term = term.substring(prefixes[i].length()).trim();
+                    break;
+                }
             }
-            int score = botHealthScore(hasNotificationAccess(), todo,
-                    countExactDuplicates(items), big,
-                    getSharedPreferences(PREFS, MODE_PRIVATE)
-                            .getLong(AUTO_BACKUP_TIME, 0));
-            setBotResponse("Santé de l'app : " + score + "/100.");
-            rebuildBotView();
-        } else if (command.contains("repondre")
-                || command.contains("attente")) {
-            setBotResponse("Je t'ouvre les conversations à répondre.");
-            currentFilter = "todo";
+            term = term.replaceFirst(
+                    "^(le |la |les |un |une |des |dans |message |"
+                            + "messages |conversation |conversations )+",
+                    "").trim();
+            if (term.isEmpty()) {
+                botSay("Chercher quoi, Vioue ? Écris par exemple "
+                        + "« cherche maman » ou « cherche merci ».");
+                return;
+            }
+            setBotResponse("Je cherche « " + term
+                    + " » dans tes conversations.");
+            savedSearchQuery = term;
+            currentFilter = "all";
+            if (searchInput != null) {
+                searchInput.setText(term);
+                searchInput.setSelection(term.length());
+            }
             switchTab(0);
             lastRenderedSnapshot = "";
             refreshIfChanged();
-        } else if (command.contains("nettoyer")
-                || command.contains("doublon")) {
-            setBotResponse("Je vérifie les doublons exacts. "
-                    + "Je te demanderai confirmation avant de retirer "
-                    + "quoi que ce soit.");
-            rebuildBotView();
-            confirmCleanDuplicates();
-        } else if (command.contains("sauvegarde")
-                || command.contains("export")) {
+            return;
+        }
+
+        // Ouvrir des écrans et des filtres.
+        boolean wantsOpen = hasAny(command, "ouvre", "ouvrir",
+                "montre", "voir", "affiche", "va sur", "aller",
+                "emmene", "amene");
+        if (hasAny(command, "whatsapp") && wantsOpen) {
+            botSay("J'ouvre WhatsApp. Reviens me voir après !");
+            openWhatsApp();
+            return;
+        }
+        if (hasAny(command, "parametres", "reglages", "options")
+                && wantsOpen && !hasAny(command, "notification")) {
+            setBotResponse("Je t'ouvre les Paramètres.");
+            switchTab(2);
+            return;
+        }
+        if (hasAny(command, "messages", "discussions", "accueil",
+                "liste") && wantsOpen
+                && !hasAny(command, "groupe", "archive", "epingle",
+                        "repondre", "attente")) {
+            openBotFilter("all",
+                    "Je t'ouvre tes conversations.");
+            return;
+        }
+        if (hasAny(command, "groupe") && wantsOpen) {
+            openBotFilter("groups", "Voici tes "
+                    + pluralBot(counts[3], "groupe", "groupes") + ".");
+            return;
+        }
+        if (hasAny(command, "archive") && wantsOpen) {
+            openBotFilter("archived", "Voici tes conversations "
+                    + "archivées (" + counts[4] + ").");
+            return;
+        }
+        if (hasAny(command, "epingle") && wantsOpen) {
+            openBotFilter("pinned", "Voici tes conversations "
+                    + "épinglées (" + counts[5] + ").");
+            return;
+        }
+
+        // Mode discret explicite.
+        if (hasAny(command, "discret")) {
+            if (hasAny(command, "desactive", "enleve", "retire",
+                    "coupe", "off", "arrete")) {
+                if (!discreetMode) {
+                    botSay("Le mode discret est déjà désactivé, "
+                            + "les aperçus sont visibles.");
+                } else {
+                    setDiscreetFromBot(false, "Mode discret "
+                            + "désactivé : les aperçus reviennent.");
+                }
+                return;
+            }
+            if (hasAny(command, "active", "mets", "allume", "on",
+                    "masque", "cache")) {
+                if (discreetMode) {
+                    botSay("Le mode discret est déjà activé : "
+                            + "les aperçus sont masqués.");
+                } else {
+                    setDiscreetFromBot(true, "Mode discret activé : "
+                            + "les aperçus sont masqués. Parfait "
+                            + "quand quelqu'un regarde ton écran.");
+                }
+                return;
+            }
+            setBotPending("discreet");
+            botSay("Le mode discret est " + (discreetMode
+                    ? "activé : les aperçus sont masqués."
+                    : "désactivé : les aperçus sont visibles.")
+                    + " Tu veux que je le " + (discreetMode
+                    ? "désactive" : "active") + " ?");
+            return;
+        }
+
+        // Autorisation notifications.
+        if (hasAny(command, "autorisation", "acces aux notifications",
+                "permission", "notifications activees",
+                "tu recois les notifications")) {
+            boolean enabled = hasNotificationAccess();
+            if (hasAny(command, "ouvre", "active", "reglage",
+                    "parametre", "corrige")) {
+                botSay(enabled
+                        ? "L'autorisation est déjà activée, mais je "
+                                + "t'ouvre les réglages pour vérifier."
+                        : "Je t'ouvre les réglages Android : active "
+                                + "WA Companion dans l'accès aux "
+                                + "notifications.");
+                openNotificationSettings();
+            } else {
+                botSay(enabled
+                        ? "Oui, l'accès aux notifications est activé : "
+                                + "je reçois les nouvelles "
+                                + "notifications WhatsApp."
+                        : "Non, l'accès aux notifications est "
+                                + "désactivé : je suis aveugle. Dis "
+                                + "« ouvre les réglages » et je t'y "
+                                + "emmène.");
+            }
+            return;
+        }
+
+        // Mise à jour et version.
+        if (hasAny(command, "mise a jour", "mettre a jour", "maj",
+                "nouvelle version", "update", "derniere version")) {
+            botSay(pickBot(
+                    "Je vérifie si une nouvelle version de "
+                            + "WA Companion est disponible.",
+                    "Un instant, je regarde si je peux grandir "
+                            + "avec une mise à jour."));
+            checkForUpdate();
+            return;
+        }
+        if (hasAny(command, "version", "quelle version")) {
+            setBotPending("update");
+            botSay("Tu es en version " + installedVersionName()
+                    + " de WA Companion. Tu veux que je vérifie "
+                    + "s'il existe plus récent ?");
+            return;
+        }
+
+        // Sauvegarde : état, action, export.
+        if (hasAny(command, "sauvegarde", "sauvegarder", "backup",
+                "export", "exporter", "copie de secours")) {
+            long backupTime = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getLong(AUTO_BACKUP_TIME, 0);
+            if (hasAny(command, "export", "partage", "notes",
+                    "envoie")) {
+                botSay("Je t'ouvre l'export de ta mémoire locale, "
+                        + "à garder dans tes notes.");
+                exportLocalMemory();
+                return;
+            }
+            if (hasAny(command, "quand", "derniere", "etat",
+                    "est ce que", "existe")) {
+                setBotPending("export");
+                botSay(backupTime > 0
+                        ? "Dernière sauvegarde automatique : "
+                                + formatFullTime(backupTime)
+                                + ". Elle protège l'app ; un export "
+                                + "dans tes notes protège aussi en "
+                                + "cas de désinstallation. Tu veux "
+                                + "que je lance l'export ?"
+                        : "Aucune sauvegarde automatique pour le "
+                                + "moment. Dis « fais une sauvegarde » "
+                                + "et je m'en occupe.");
+                return;
+            }
             saveAutoBackup();
             gainBotXp(5);
-            setBotResponse("Sauvegarde automatique faite. "
-                    + "Je t'ouvre aussi l'export à garder dans tes notes.");
-            rebuildBotView();
-            exportLocalMemory();
-        } else if (command.contains("mise a jour")
-                || command.contains("update")) {
-            setBotResponse("Je vérifie si une nouvelle version "
-                    + "de WA Companion est disponible.");
-            rebuildBotView();
-            checkForUpdate();
-        } else if (command.contains("discret")) {
-            boolean next = !discreetMode;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean("discreet_mode", next).apply();
-            discreetMode = next;
-            gainBotXp(5);
-            setBotResponse(next
-                    ? "Mode discret activé. Les aperçus sont masqués."
-                    : "Mode discret désactivé.");
-            recreate();
-        } else if (command.contains("conseil")) {
+            setBotPending("export");
+            botSay("Sauvegarde automatique faite à l'instant. ✅ "
+                    + "Tu veux aussi l'export à garder dans "
+                    + "tes notes ?");
+            return;
+        }
+
+        // Actions groupées (confirmation avant modification).
+        if (hasAny(command, "tout lu", "tout marquer lu",
+                "marquer tout lu", "marque tout comme lu",
+                "tout est lu", "zero attente")) {
+            if (counts[2] == 0) {
+                botSay("Rien à marquer : aucune conversation "
+                        + "n'attend de réponse. Beau travail, Vioue !");
+            } else {
+                botSay("Je te demande confirmation avant de marquer "
+                        + "les " + counts[2] + " conversations "
+                        + "à répondre comme lues.");
+                confirmBotGroupAction("read");
+            }
+            return;
+        }
+        if (hasAny(command, "archive les anciennes",
+                "archiver les anciennes", "archive les vieilles",
+                "archiver", "menage des archives")) {
+            botSay("Je te demande confirmation avant d'archiver "
+                    + "les anciennes conversations lues, non "
+                    + "épinglées, inactives depuis plus de 7 jours.");
+            confirmBotGroupAction("archive");
+            return;
+        }
+        if (hasAny(command, "nettoie", "nettoyer", "menage",
+                "supprime les doublons", "enleve les doublons",
+                "retire les doublons", "clean")) {
+            if (counts[8] == 0) {
+                botSay("J'ai vérifié : aucun doublon évident. "
+                        + "Ton historique est propre. ✨");
+            } else {
+                botSay("J'ai repéré " + pluralBot(counts[8],
+                        "doublon évident", "doublons évidents")
+                        + ". Confirmation d'abord, ensuite je "
+                        + "nettoie l'historique local.");
+                confirmCleanDuplicates();
+            }
+            return;
+        }
+
+        // Qui attend depuis le plus longtemps ?
+        if (hasAny(command, "qui attend", "plus longtemps",
+                "plus ancienne", "attend depuis", "en retard",
+                "oublie de repondre", "pas repondu")) {
+            Conversation oldest = oldestTodoConversation();
+            if (oldest == null) {
+                botSay(pickBot(
+                        "Personne n'attend, Vioue. Tout est à jour !",
+                        "Aucune attente en cours. Tu es à jour."));
+            } else {
+                String who = discreetMode
+                        ? "une conversation masquée (mode discret)"
+                        : displayName(oldest);
+                setBotPending("todo");
+                botSay("C'est " + who + ", en attente depuis le "
+                        + formatFullTime(oldest.latest.time)
+                        + ". Au total, " + pluralBot(counts[2],
+                                "conversation attend",
+                                "conversations attendent")
+                        + " une réponse. Tu veux que je t'ouvre "
+                        + "la liste à répondre ?");
+            }
+            return;
+        }
+
+        // Résumé de la situation / de la journée.
+        if (hasAny(command, "resume", "bilan", "situation",
+                "quoi de neuf", "des nouvelles", "journee",
+                "recap", "point sur", "comment ca se passe")) {
+            Conversation oldest = oldestTodoConversation();
+            StringBuilder text = new StringBuilder();
+            text.append("Voici ton résumé, Vioue :\n");
+            text.append("• Aujourd'hui : ").append(pluralBot(
+                    counts[9], "élément reçu", "éléments reçus"))
+                    .append("\n");
+            text.append("• ").append(pluralBot(counts[0],
+                    "conversation locale", "conversations locales"))
+                    .append(", ").append(counts[1])
+                    .append(" éléments mémorisés\n");
+            text.append("• À répondre : ").append(counts[2]);
+            if (oldest != null) {
+                text.append(" (plus ancienne : ")
+                        .append(discreetMode ? "masquée"
+                                : displayName(oldest))
+                        .append(")");
+            }
+            text.append("\n• Santé de l'app : ")
+                    .append(botHealthNow(counts)).append("/100");
+            if (counts[8] > 0) {
+                text.append("\n• ").append(pluralBot(counts[8],
+                        "doublon à nettoyer",
+                        "doublons à nettoyer"));
+            }
+            if (counts[2] > 0) {
+                setBotPending("todo");
+                text.append("\nTu veux voir qui attend une réponse ?");
+            } else if (counts[8] > 0) {
+                setBotPending("clean");
+                text.append("\nTu veux que je nettoie les doublons ?");
+            }
+            botSay(text.toString());
+            return;
+        }
+
+        // Santé / score.
+        if (hasAny(command, "sante", "score", "etat de l app",
+                "etat general", "diagnostic")) {
+            int score = botHealthNow(counts);
+            String detail = score >= 85
+                    ? "État excellent. Je surveille, tu respires."
+                    : score >= 60
+                            ? "État correct : " + counts[2]
+                                    + " à répondre, " + counts[8]
+                                    + " doublon(s), " + counts[7]
+                                    + " grosse(s) bulle(s)."
+                            : "État à améliorer : autorisation, "
+                                    + "réponses en attente ou doublons "
+                                    + "pèsent sur le score.";
+            if (counts[8] > 0) {
+                setBotPending("clean");
+                detail += " Tu veux que je nettoie les doublons ?";
+            } else if (counts[2] > 0) {
+                setBotPending("todo");
+                detail += " Tu veux voir les conversations "
+                        + "à répondre ?";
+            }
+            botSay("Santé de l'app : " + score + "/100. " + detail);
+            return;
+        }
+
+        // Doublons et grosses bulles (état).
+        if (hasAny(command, "doublon")) {
+            if (counts[8] == 0) {
+                botSay("Aucun doublon évident dans ton historique "
+                        + "local. Tout est propre. ✨");
+            } else {
+                setBotPending("clean");
+                botSay("J'ai repéré " + pluralBot(counts[8],
+                        "doublon évident", "doublons évidents")
+                        + " : des éléments strictement identiques. "
+                        + "Tu veux que je les nettoie ?");
+            }
+            return;
+        }
+        if (hasAny(command, "grosse bulle", "grosses bulles",
+                "pave", "multi lignes", "multiligne")) {
+            botSay(counts[7] == 0
+                    ? "Aucune grosse bulle multi-lignes pour le "
+                            + "moment, la relecture est légère."
+                    : "Il y a " + pluralBot(counts[7],
+                            "grosse bulle multi-lignes",
+                            "grosses bulles multi-lignes")
+                            + ". C'est WhatsApp qui regroupe "
+                            + "plusieurs messages dans une seule "
+                            + "notification ; les séparer est dans "
+                            + "mes idées d'amélioration.");
+            return;
+        }
+
+        // Mémoire / stockage.
+        if (hasAny(command, "memoire", "stockage", "place",
+                "capacite", "limite", "plein")) {
+            int percent = counts[1] * 100 / 500;
+            botSay("Ma mémoire locale contient " + counts[1]
+                    + " éléments sur 500 (" + percent + " %). "
+                    + "Quand elle approche la limite, les plus "
+                    + "anciens éléments sortent en premier.");
+            return;
+        }
+
+        // Conseil.
+        if (hasAny(command, "conseil", "astuce", "tip",
+                "que me conseilles", "recommande")) {
             SharedPreferences prefs =
                     getSharedPreferences(PREFS, MODE_PRIVATE);
             prefs.edit().putInt(WA_BOT_ADVICE_INDEX,
                     prefs.getInt(WA_BOT_ADVICE_INDEX, 0) + 1).apply();
-            setBotResponse(currentBotAdvice());
-            rebuildBotView();
-        } else if (command.contains("tout lu")
-                || command.contains("marquer lu")) {
-            setBotResponse("Je te demande confirmation avant de tout "
-                    + "marquer comme lu.");
-            rebuildBotView();
-            confirmBotGroupAction("read");
-        } else if (command.contains("archiver")) {
-            setBotResponse("Je te demande confirmation avant "
-                    + "d'archiver les anciennes conversations lues.");
-            rebuildBotView();
-            confirmBotGroupAction("archive");
-        } else if (command.contains("bonjour")
-                || command.contains("salut")) {
-            setBotResponse("Salut Vioue ! Mon but est simple : "
-                    + "rendre WA Companion meilleur, un conseil "
-                    + "à la fois.");
-            rebuildBotView();
-        } else {
-            setBotResponse("Je n'ai pas compris cet ordre. "
-                    + "Écris « aide » pour voir ce que je sais faire.");
-            rebuildBotView();
+            botSay("💡 " + currentBotAdvice());
+            return;
         }
+
+        // Compteurs précis (« combien de... » et variantes).
+        boolean asksCount = hasAny(command, "combien", "nombre",
+                "stats", "statistique", "compteur");
+        if (asksCount || hasAny(command, "a repondre", "en attente",
+                "groupe", "archive", "epingle")) {
+            if (hasAny(command, "groupe")) {
+                botSay("Tu suis " + pluralBot(counts[3], "groupe",
+                        "groupes") + " dans WA Companion.");
+                return;
+            }
+            if (hasAny(command, "archive")) {
+                botSay("Tu as " + pluralBot(counts[4],
+                        "conversation archivée",
+                        "conversations archivées") + ".");
+                return;
+            }
+            if (hasAny(command, "epingle")) {
+                botSay("Tu as " + pluralBot(counts[5],
+                        "conversation épinglée",
+                        "conversations épinglées") + ".");
+                return;
+            }
+            if (hasAny(command, "reponse envoyee", "mes reponses",
+                    "reponses locales")) {
+                botSay("Tu as envoyé " + pluralBot(counts[6],
+                        "réponse depuis WA Companion",
+                        "réponses depuis WA Companion") + ".");
+                return;
+            }
+            if (hasAny(command, "message", "element",
+                    "notification")) {
+                botSay("Je mémorise " + pluralBot(counts[1],
+                        "élément", "éléments") + " au total, dont "
+                        + counts[9] + " aujourd'hui.");
+                return;
+            }
+            if (hasAny(command, "a repondre", "en attente",
+                    "attendent", "repondre")) {
+                if (counts[2] == 0) {
+                    botSay("Aucune conversation à répondre. "
+                            + "Tout est à jour, Vioue !");
+                } else if (wantsOpen || !asksCount) {
+                    openBotFilter("todo", "Je t'ouvre les "
+                            + pluralBot(counts[2],
+                                    "conversation à répondre",
+                                    "conversations à répondre") + ".");
+                } else {
+                    setBotPending("todo");
+                    botSay("Tu as " + pluralBot(counts[2],
+                            "conversation à répondre",
+                            "conversations à répondre")
+                            + ". Tu veux que je te les montre ?");
+                }
+                return;
+            }
+            if (hasAny(command, "conversation", "discussion",
+                    "contact") || asksCount) {
+                botSay("Tu as " + pluralBot(counts[0],
+                        "conversation locale",
+                        "conversations locales") + ", "
+                        + counts[1] + " éléments mémorisés, "
+                        + counts[2] + " à répondre, "
+                        + counts[3] + " groupe(s). Version "
+                        + installedVersionName() + ".");
+                return;
+            }
+        }
+
+        // Repli intelligent : reformuler, proposer des chips proches,
+        // journaliser la phrase localement pour apprendre.
+        logBotUnknown(raw);
+        String[] chips;
+        if (hasAny(command, "conv", "discut", "parle", "ecri")) {
+            chips = new String[]{"Fais-moi un résumé",
+                    "Qui attend depuis le plus longtemps ?",
+                    "Combien de conversations ?"};
+        } else if (hasAny(command, "app", "telephone", "reglage",
+                "option")) {
+            chips = new String[]{"Santé de l'app",
+                    "Vérifier les mises à jour",
+                    "Active le mode discret"};
+        } else if (hasAny(command, "toi", "tu", "bot", "robot")) {
+            chips = new String[]{"Qui es-tu ?",
+                    "Que sais-tu faire ?", "Raconte une blague"};
+        } else {
+            chips = new String[]{"Fais-moi un résumé",
+                    "Que sais-tu faire ?", "Un conseil"};
+        }
+        saveBotChips(chips);
+        String echo = raw.length() > 60
+                ? raw.substring(0, 60) + "…" : raw;
+        botSay(pickBot(
+                "Hmm, « " + echo + " » — je ne suis pas sûr de "
+                        + "comprendre. Je note ta phrase localement "
+                        + "pour apprendre. En attendant, touche une "
+                        + "suggestion ci-dessous ou reformule "
+                        + "simplement.",
+                "Je n'ai pas encore appris ça, Vioue : « " + echo
+                        + " ». Je le journalise en local pour "
+                        + "m'améliorer. Essaie une des suggestions "
+                        + "ci-dessous."));
     }
 
     private void confirmBotGroupAction(final String action) {
@@ -1428,7 +2453,9 @@ public class MainActivity extends Activity {
         final ArrayList<NotificationItem> items = loadNotifications();
         final int duplicates = countExactDuplicates(items);
         if (duplicates == 0) {
-            toast("Aucun doublon évident.");
+            setBotResponse("J'ai vérifié : aucun doublon évident. "
+                    + "Ton historique est propre. ✨");
+            botFocusInput = true;
             rebuildBotView();
             return;
         }
