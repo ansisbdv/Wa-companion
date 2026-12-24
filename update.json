@@ -1,6 +1,1 @@
-{
-  "versionCode": 5,
-  "versionName": "1.4",
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v1.4/WA-Companion.apk",
-  "notes": "Vraie conversation : le retour Android revient à la liste, les nouveaux messages apparaissent en direct dans la conversation ouverte, le clavier reste ouvert après une réponse, la recherche et la position sont conservées, et la rotation ne perd plus ton écran."
-}
+{"apkUrl":"https://github.com/ansisbdv/Wa-companion/releases/download/v1.5/WA-Companion.apk","notes":"WA-Bot arrive dans l'application : une mini IA locale faite de code, avec son interface dédiée, son tableau de bord, son score de santé, ses conseils, ses commandes en français et ses actions groupées. Elle réfléchit sur ton téléphone, sans envoyer tes conversations sur internet.","versionCode":6,"versionName":"1.5"}
