@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.2/WA-Companion.apk",
-  "notes": "Tes messages WhatsApp aussi : WA Companion lit mieux les notifications (chaque message séparé, tes réponses reconnues comme « Moi »), et tu peux importer une discussion exportée depuis WhatsApp (discussion → ⋮ → Plus → Exporter la discussion → Sans médias, puis partage le fichier vers WA Companion ou Paramètres → Importer une discussion WhatsApp). Tes messages envoyés dans WhatsApp apparaissent après cet import, fusion sans doublons, 100 % en local. En temps réel, WA Companion voit les notifications et les réponses envoyées depuis l'app.",
-  "versionCode": 13,
-  "versionName": "2.2"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.3/WA-Companion.apk",
+  "notes": "Plus fluide après import : les longues discussions importées s'ouvrent par lots de messages récents avec un bouton pour afficher les plus anciens, la recherche et la frappe ne bloquent plus, l'import et la sauvegarde travaillent en arrière-plan, et WA Companion ne relit plus tout l'historique chaque seconde. Tes conversations et ce que WA-Bot a appris sont conservés.",
+  "versionCode": 14,
+  "versionName": "2.3"
 }
