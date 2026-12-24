@@ -742,23 +742,26 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
     }
 
     // Extraction des messages individuels. Voie principale :
-    // MessagingStyle, qui donne chaque message avec son heure
-    // et son expéditeur (Person). Repli : les extras bruts.
+    // les bundles MessagingStyle de EXTRA_MESSAGES, lus par
+    // Message.getMessagesFromBundleArray (framework Android,
+    // sans AndroidX : extractMessagingStyleFromNotification
+    // n'existe que dans NotificationCompat). Chaque message
+    // donne son heure et son expéditeur (Person).
+    // Repli : les extras bruts.
     private List<ExtractedMessage> extractMessages(
             Notification notification, long postTime) {
         List<ExtractedMessage> result =
                 new ArrayList<ExtractedMessage>();
         try {
-            Notification.MessagingStyle style =
-                    Notification.MessagingStyle
-                            .extractMessagingStyleFromNotification(
-                                    notification);
-            if (style != null && style.getMessages() != null
-                    && !style.getMessages().isEmpty()) {
-                Object user = messagingUser(style, notification);
+            Parcelable[] bundles = notification.extras
+                    .getParcelableArray(Notification.EXTRA_MESSAGES);
+            if (bundles != null && bundles.length > 0) {
+                Object user = messagingUser(notification);
                 List<Notification.MessagingStyle.Message> messages =
-                        style.getMessages();
-                for (int i = 0; i < messages.size(); i++) {
+                        Notification.MessagingStyle.Message
+                                .getMessagesFromBundleArray(bundles);
+                for (int i = 0; messages != null
+                        && i < messages.size(); i++) {
                     Notification.MessagingStyle.Message message =
                             messages.get(i);
                     if (message == null || message.getText() == null) {
@@ -790,23 +793,15 @@ public class WhatsAppNotificationListener extends NotificationListenerService {
         return extractFromExtras(notification.extras, postTime);
     }
 
-    // L'utilisateur du MessagingStyle (Vioue), via réflexion :
-    // Person et getUser n'existent qu'à partir d'Android 9
-    // (API 28) et l'app vise aussi Android 8.
-    private Object messagingUser(Notification.MessagingStyle style,
-                                 Notification notification) {
+    // L'utilisateur du MessagingStyle (Vioue), lu dans les
+    // extras de la notification. Person n'existe qu'à partir
+    // d'Android 9 (API 28) et l'app vise aussi Android 8 :
+    // on le manipule donc comme un Object, par réflexion.
+    private Object messagingUser(Notification notification) {
         if (Build.VERSION.SDK_INT >= 28) {
             try {
-                Method getUser = style.getClass()
-                        .getMethod("getUser");
-                Object user = getUser.invoke(style);
-                if (user != null) return user;
-            } catch (Exception ignored) {
-            }
-            try {
-                Object person = notification.extras
+                return notification.extras
                         .getParcelable("android.messagingUser");
-                if (person != null) return person;
             } catch (Exception ignored) {
             }
         }
