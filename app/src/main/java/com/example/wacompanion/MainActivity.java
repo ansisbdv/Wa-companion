@@ -113,6 +113,12 @@ public class MainActivity extends Activity {
     // Elle sera remplie quand l'hébergement des versions sera créé.
     private static final String UPDATE_INFO_URL =
             "https://raw.githubusercontent.com/ansisbdv/Wa-companion/main/update.json";
+    // 2.4 : lecture directe de la dernière release GitHub pour
+    // les futures versions, avec repli sûr sur update.json.
+    private static final String LATEST_RELEASE_API_URL =
+            "https://api.github.com/repos/ansisbdv/Wa-companion/releases/latest";
+    private static final String BUILD_GRADLE_URL =
+            "https://raw.githubusercontent.com/ansisbdv/Wa-companion/main/app/build.gradle";
 
     private static final int BG_DARK = Color.rgb(11, 20, 26);
     private static final int SURFACE_DARK = Color.rgb(31, 44, 52);
@@ -197,6 +203,13 @@ public class MainActivity extends Activity {
     private String lastAutoBackupFingerprint = "";
     private boolean autoBackupRunning = false;
     private boolean autoBackupQueued = false;
+    // Grand cerveau WA-Bot 2.4 : objets paresseux, jamais créés
+    // à l'ouverture de l'application.
+    private WaBotMemory botMemoryModel = null;
+    private WaBotLanguageModel botLanguageModel = null;
+    private WaBotIntentModel botIntentModel = null;
+    private boolean botBrainPreloadStarted = false;
+    private boolean botCommandReplay = false;
     private boolean chatImportRunning = false;
     private final Runnable searchRefreshTask = new Runnable() {
         @Override
@@ -870,6 +883,7 @@ public class MainActivity extends Activity {
         }
         botTabContainer.removeAllViews();
         botTabContainer.setBackgroundColor(BOT_BG);
+        preloadBotBrain();
 
         int[] counts = botCounts();
 
@@ -1111,21 +1125,15 @@ public class MainActivity extends Activity {
     // variées, question en attente (oui/non) et repli intelligent.
     // Aucune donnée ne quitte le téléphone.
     private String normalizeBot(String value) {
-        String text = normalizeForSearch(value == null ? "" : value);
-        text = text.replace("œ", "oe").replace("æ", "ae");
-        text = text.replaceAll("[^a-z0-9 ]", " ");
-        return text.replaceAll(" +", " ").trim();
+        return WaBotText.normalize(value);
     }
 
     private boolean hasAny(String command, String... needles) {
-        for (int i = 0; i < needles.length; i++) {
-            if (command.contains(needles[i])) return true;
-        }
-        return false;
+        return WaBotText.containsAny(command, needles);
     }
 
     private boolean botWord(String command, String word) {
-        return (" " + command + " ").contains(" " + word + " ");
+        return WaBotText.hasWord(command, word);
     }
 
     private String pickBot(String... variants) {
@@ -1275,6 +1283,13 @@ public class MainActivity extends Activity {
             botSay("Je pense à un nombre entre 1 et 100. Devine.");
             return true;
         }
+        if ("forget_memory".equals(action)) {
+            confirmForgetBotMemory();
+            return true;
+        }
+        if (action != null && action.startsWith("intent:")) {
+            return executeBotIntent(action.substring(7), true);
+        }
         if (action != null && action.startsWith("typo:")) {
             runBotCommand(action.substring(5));
             return true;
@@ -1285,6 +1300,190 @@ public class MainActivity extends Activity {
             return true;
         }
         return false;
+    }
+
+    private void replayBotCommand(String command) {
+        boolean previous = botCommandReplay;
+        botCommandReplay = true;
+        try {
+            runBotCommand(command);
+        } finally {
+            botCommandReplay = previous;
+        }
+    }
+
+    /**
+     * Exécute une intention reconnue par le classifieur local.
+     * confirmed=false : seules les intentions sûres passent, les
+     * modificatrices demandent d'abord oui/non puis leur propre
+     * confirmation chiffrée quand elle existe.
+     */
+    private boolean executeBotIntent(String intent, boolean confirmed) {
+        int[] counts = botCounts();
+        if ("summary".equals(intent)) {
+            replayBotCommand("résumé");
+            return true;
+        }
+        if ("todo".equals(intent)) {
+            if (counts[2] == 0) {
+                botSay("Aucune. Tout est à jour.");
+            } else {
+                openBotFilter("todo", "Je t'ouvre les "
+                        + pluralBot(counts[2],
+                                "conversation à répondre",
+                                "conversations à répondre") + ".");
+            }
+            return true;
+        }
+        if ("oldest".equals(intent)) {
+            replayBotCommand("qui attend depuis le plus longtemps");
+            return true;
+        }
+        if ("health".equals(intent)) {
+            replayBotCommand("santé de l'app");
+            return true;
+        }
+        if ("duplicates".equals(intent)) {
+            replayBotCommand("combien de doublons");
+            return true;
+        }
+        if ("groups".equals(intent)) {
+            openBotFilter("groups", "Voici tes "
+                    + pluralBot(counts[3], "groupe", "groupes")
+                    + ".");
+            return true;
+        }
+        if ("archived".equals(intent)) {
+            openBotFilter("archived", "Voici tes conversations "
+                    + "archivées (" + counts[4] + ").");
+            return true;
+        }
+        if ("pinned".equals(intent)) {
+            openBotFilter("pinned", "Voici tes conversations "
+                    + "épinglées (" + counts[5] + ").");
+            return true;
+        }
+        if ("advice".equals(intent)) {
+            botSay("💡 " + currentBotAdvice());
+            return true;
+        }
+        if ("idea".equals(intent)) {
+            replayBotCommand("idée d'amélioration");
+            return true;
+        }
+        if ("joke".equals(intent)) {
+            botSay(botJoke());
+            return true;
+        }
+        if ("fact".equals(intent)) {
+            botSay(botFact());
+            return true;
+        }
+        if ("new_conversation".equals(intent)) {
+            setBotResponse("J'ouvre Nouvelle conversation.");
+            showNewConversationScreen();
+            return true;
+        }
+        if ("open_whatsapp".equals(intent)) {
+            botSay("J'ouvre WhatsApp.");
+            openWhatsApp();
+            return true;
+        }
+        if ("settings".equals(intent)) {
+            setBotResponse("J'ouvre les Paramètres.");
+            switchTab(2);
+            return true;
+        }
+        if ("messages".equals(intent)) {
+            openBotFilter("all", "Voici tes conversations.");
+            return true;
+        }
+        if ("search".equals(intent)) {
+            botSay("Chercher quoi ? Exemple : « cherche maman ».");
+            return true;
+        }
+        if ("memory".equals(intent)) {
+            botSay(botMemory().summary());
+            return true;
+        }
+        if ("learning".equals(intent)) {
+            replayBotCommand("tu as appris quoi");
+            return true;
+        }
+        if ("help".equals(intent)) {
+            replayBotCommand("aide");
+            return true;
+        }
+        // Intentions modificatrices ou externes : jamais directes
+        // sur la seule confiance du classifieur.
+        if (!confirmed) {
+            return false;
+        }
+        if ("update".equals(intent)) {
+            botSay("Je vérifie.");
+            checkForUpdate();
+            return true;
+        }
+        if ("backup".equals(intent)) {
+            saveAutoBackup();
+            gainBotXp(5);
+            setBotPending("export");
+            botSay("Sauvegarde faite ✅. Export aussi ?");
+            return true;
+        }
+        if ("export".equals(intent)) {
+            botSay("J'ouvre l'export.");
+            exportLocalMemory();
+            return true;
+        }
+        if ("discreet".equals(intent)) {
+            setDiscreetFromBot(!discreetMode, !discreetMode
+                    ? "Mode discret activé : les aperçus sont masqués."
+                    : "Mode discret désactivé : les aperçus reviennent.");
+            return true;
+        }
+        if ("clean".equals(intent)) {
+            if (counts[8] == 0) {
+                botSay("Aucun doublon. C'est propre ✨");
+            } else {
+                botSay("Je te demande confirmation.");
+                confirmCleanDuplicates();
+            }
+            return true;
+        }
+        if ("read_all".equals(intent)) {
+            botSay("Je te demande confirmation.");
+            confirmBotGroupAction("read");
+            return true;
+        }
+        if ("archive_old".equals(intent)) {
+            botSay("Je te demande confirmation.");
+            confirmBotGroupAction("archive");
+            return true;
+        }
+        return false;
+    }
+
+    private void confirmForgetBotMemory() {
+        new AlertDialog.Builder(this)
+                .setTitle("Tout oublier sur toi ?")
+                .setMessage("J'efface prénom, goûts, favoris, "
+                        + "projets et humeur notés dans WA-Bot. "
+                        + "Tes conversations et les phrases apprises "
+                        + "ne sont pas touchées.")
+                .setNegativeButton("Annuler", null)
+                .setPositiveButton("Oublier",
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d,
+                                                int w) {
+                                botMemory().clearAll();
+                                saveBotMemory();
+                                botSay("Oublié. On repart à zéro "
+                                        + "côté mémoire.");
+                            }
+                        })
+                .show();
     }
 
     private void logBotUnknown(String phrase) {
@@ -1320,9 +1519,11 @@ public class MainActivity extends Activity {
             botSay(pickBot("Je t'écoute.", "Dis-moi."));
             return;
         }
-        appendBotChat("user", raw);
-        learnFromUser(raw);
-        gainBotXp(1);
+        if (!botCommandReplay) {
+            appendBotChat("user", raw);
+            learnFromUser(raw);
+            gainBotXp(1);
+        }
         int[] counts = botCounts();
         String pending = botPending();
 
@@ -1478,9 +1679,16 @@ public class MainActivity extends Activity {
                     + "• nettoie les doublons, tout marquer lu, "
                     + "archive les anciennes\n"
                     + "• sauvegarde, mise à jour, mode discret\n"
-                    + "• conseil, idée, blague, jeu, calcul\n"
+                    + "• conseil basé sur tes vraies données, "
+                    + "idée, blague, jeu\n"
+                    + "• calculs avec parenthèses, pourcentages, "
+                    + "conversions\n"
+                    + "• j'aime…, mon projet c'est…, oublie… "
+                    + "(mémoire locale)\n"
                     + "• parle comme moi (j'apprends de tes "
                     + "phrases, en local)\n"
+                    + "• discute de plein de sujets, même en "
+                    + "charabia\n"
                     + "• réfléchis, montre ta réflexion\n"
                     + "• aide-moi à choisir X ou Y");
             return;
@@ -1931,13 +2139,166 @@ public class MainActivity extends Activity {
     }
 
     private void botSetPref(String key, String value) {
+        if (WA_BOT_MOOD.equals(key)) {
+            botMemory().setMood(value);
+            saveBotMemory();
+            return;
+        }
+        if (WA_BOT_TOPIC.equals(key)) {
+            botMemory().addRecentTopic(value);
+            saveBotMemory();
+            return;
+        }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(key, value == null ? "" : value).apply();
     }
 
     private String botUserName() {
-        String name = botPref(WA_BOT_USER_NAME);
+        String name = botMemory().getName();
         return name.isEmpty() ? "Vioue" : name;
+    }
+
+    // ----------------------------------------------------------
+    // Grand cerveau WA-Bot 2.4 : chargement paresseux, migration
+    // des anciennes clés, sauvegarde locale. Aucun corpus n'est
+    // construit à l'ouverture de WA Companion.
+    // ----------------------------------------------------------
+    private static final String WA_BOT_MEMORY = "wa_bot_memory";
+    private static final String WA_BOT_MARKOV_V2 =
+            "wa_bot_markov_v2";
+    private static final String WA_BOT_LAST_TOPIC_REPLY =
+            "wa_bot_last_topic_reply";
+
+    private synchronized WaBotMemory botMemory() {
+        if (botMemoryModel != null) return botMemoryModel;
+        WaBotMemory memory = new WaBotMemory();
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        String raw = prefs.getString(WA_BOT_MEMORY, "");
+        boolean loaded = false;
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                memory.load(new JSONObject(raw));
+                loaded = true;
+            } catch (Exception ignored) {
+                // Mémoire illisible : on repart des anciennes clés.
+            }
+        }
+        boolean merged = memory.mergeLegacy(
+                prefs.getString(WA_BOT_USER_NAME, ""),
+                prefs.getString(WA_BOT_LIKES, ""),
+                prefs.getString(WA_BOT_DISLIKES, ""),
+                prefs.getString(WA_BOT_FAVORITE, ""),
+                prefs.getString(WA_BOT_MOOD, ""),
+                prefs.getString(WA_BOT_TOPIC, ""));
+        botMemoryModel = memory;
+        if (!loaded || merged) {
+            saveBotMemory();
+        }
+        return botMemoryModel;
+    }
+
+    private synchronized void saveBotMemory() {
+        if (botMemoryModel == null) return;
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        prefs.edit()
+                .putString(WA_BOT_MEMORY,
+                        botMemoryModel.exportJson().toString())
+                // Anciennes clés synchronisées pour les anciennes
+                // versions et les sauvegardes rétrocompatibles.
+                .putString(WA_BOT_USER_NAME,
+                        botMemoryModel.getName())
+                .putString(WA_BOT_LIKES,
+                        botMemoryModel.firstLike())
+                .putString(WA_BOT_DISLIKES,
+                        botMemoryModel.firstDislike())
+                .putString(WA_BOT_FAVORITE,
+                        botMemoryModel.firstFavorite())
+                .putString(WA_BOT_MOOD, botMemoryModel.getMood())
+                .putString(WA_BOT_TOPIC,
+                        botMemoryModel.latestTopic())
+                .apply();
+    }
+
+    private synchronized WaBotLanguageModel botLanguage() {
+        if (botLanguageModel != null) return botLanguageModel;
+        WaBotLanguageModel model = new WaBotLanguageModel();
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        int sentences = Math.max(0,
+                prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0));
+        String rawV2 = prefs.getString(WA_BOT_MARKOV_V2, "");
+        boolean loaded = false;
+        if (rawV2 != null && !rawV2.isEmpty()) {
+            try {
+                model.loadJson(new JSONObject(rawV2), sentences);
+                loaded = true;
+            } catch (Exception ignored) {
+                // Modèle v2 illisible : repli sur l'ancien format.
+            }
+        }
+        if (!loaded) {
+            String legacyRaw = prefs.getString(WA_BOT_MARKOV, "");
+            JSONObject legacy = null;
+            if (legacyRaw != null && !legacyRaw.isEmpty()) {
+                try {
+                    legacy = new JSONObject(legacyRaw);
+                } catch (Exception ignored) {
+                    legacy = null;
+                }
+            }
+            model.loadLegacy(legacy, sentences);
+            botLanguageModel = model;
+            saveBotLanguage(false);
+        } else {
+            botLanguageModel = model;
+        }
+        return botLanguageModel;
+    }
+
+    private synchronized void saveBotLanguage(boolean syncLegacy) {
+        if (botLanguageModel == null) return;
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        SharedPreferences.Editor editor = prefs.edit()
+                .putString(WA_BOT_MARKOV_V2,
+                        botLanguageModel.exportJson().toString())
+                .putInt(WA_BOT_MARKOV_SENTENCES,
+                        botLanguageModel.learnedPhrases());
+        if (syncLegacy) {
+            editor.putString(WA_BOT_MARKOV,
+                    botLanguageModel.exportLegacyJson().toString());
+        }
+        editor.apply();
+    }
+
+    private synchronized WaBotIntentModel botIntent() {
+        if (botIntentModel == null) {
+            botIntentModel = new WaBotIntentModel();
+        }
+        return botIntentModel;
+    }
+
+    /**
+     * Précharge le corpus en arrière-plan quand l'onglet WA-Bot
+     * s'ouvre : la première phrase ne paie pas la construction.
+     */
+    private void preloadBotBrain() {
+        if (botBrainPreloadStarted) return;
+        botBrainPreloadStarted = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    botMemory();
+                    botLanguage().ensureSeed();
+                    botIntent().classify("resume");
+                } catch (Exception ignored) {
+                    // Préchargement facultatif, jamais bloquant.
+                }
+            }
+        }).start();
     }
 
     private String pickBotArray(String[] variants) {
@@ -2127,82 +2488,34 @@ public class MainActivity extends Activity {
                         + "4 000 lignes, et je tiens dans ta poche."});
     }
 
-    // Mémoire de l'utilisateur, style AIML : prénom, goûts,
-    // préférences, humeur. Tout reste sur le téléphone.
+    // Mémoire de l'utilisateur 2.4 : prénom, goûts, dégoûts,
+    // favoris, projets, humeur. Adaptée de Claude, bornée,
+    // corrigeable, oublis ciblés. Tout reste sur le téléphone.
     private boolean botMemory(String raw, String command) {
-        String captured;
-        captured = captureAny(command, "je m appelle ",
-                "mon prenom est ", "appelle moi ", "moi c est ");
-        if (captured != null && captured.length() <= 30
-                && !hasAny(captured, "pas", "plus", "quoi")) {
-            String name = captured.split(" ")[0];
-            name = name.substring(0, 1).toUpperCase(Locale.FRENCH)
-                    + name.substring(1);
-            botSetPref(WA_BOT_USER_NAME, name);
-            gainBotXp(3);
-            botSay(pickBot("Enchanté, " + name + " ! Noté.",
-                    name + ", c'est noté."));
+        if (hasAny(command, "oublie tout ce que tu sais sur moi",
+                "oublie tout sur moi",
+                "efface ta memoire sur moi",
+                "efface tout ce que tu sais sur moi",
+                "oublie ma memoire")) {
+            setBotPending("forget_memory");
+            botSay("Tout oublier sur toi : prénom, goûts, "
+                    + "favoris, projets, humeur ? "
+                    + "Tes conversations ne bougent pas.");
             return true;
         }
-        if (hasAny(command, "comment je m appelle",
-                "mon prenom", "tu connais mon nom",
-                "quel est mon nom")) {
-            botSay(botUserName() + ", évidemment.");
-            return true;
+        WaBotMemory.Result result = botMemory().handle(raw, command);
+        if (result == null) return false;
+        if (result.changed) {
+            saveBotMemory();
+            if (result.learnedFact) gainBotXp(2);
         }
-        captured = captureAny(command, "je n aime pas ",
-                "je deteste ", "j ai horreur de ");
-        if (captured != null) {
-            botSetPref(WA_BOT_DISLIKES, captured);
-            botSay("Noté : pas fan de " + captured + ".");
-            return true;
+        if (result.reply == null) {
+            // Humeur retenue : la réponse vient du cerveau
+            // conversationnel, comme avant.
+            return false;
         }
-        captured = captureAny(command, "j adore ", "j aime ",
-                "je kiffe ", "je suis fan de ");
-        if (captured != null) {
-            botSetPref(WA_BOT_LIKES, captured);
-            gainBotXp(2);
-            botSay(pickBot(captured + ", noté.",
-                    "Bon goût. C'est retenu.",
-                    "Noté. Qu'est-ce que tu aimes là-dedans ?"));
-            return true;
-        }
-        if (hasAny(command, "qu est ce que j aime",
-                "ce que j aime", "mes gouts", "tu sais ce que j aime")) {
-            String likes = botPref(WA_BOT_LIKES);
-            String dislikes = botPref(WA_BOT_DISLIKES);
-            String favorite = botPref(WA_BOT_FAVORITE);
-            if (likes.isEmpty() && dislikes.isEmpty()
-                    && favorite.isEmpty()) {
-                botSay("Rien encore. Dis-moi « j'aime… » "
-                        + "et je retiens.");
-            } else {
-                StringBuilder text = new StringBuilder(
-                        "D'après ma mémoire locale, " + botUserName()
-                                + " :");
-                if (!likes.isEmpty()) {
-                    text.append("\n• Tu aimes : ").append(likes);
-                }
-                if (!favorite.isEmpty()) {
-                    text.append("\n• Ton préféré : ").append(favorite);
-                }
-                if (!dislikes.isEmpty()) {
-                    text.append("\n• Tu n'aimes pas : ")
-                            .append(dislikes);
-                }
-                botSay(text.toString());
-            }
-            return true;
-        }
-        if (command.contains("prefere") && command.contains(" est ")) {
-            String favorite = captureAfter(command, " est ");
-            if (favorite != null && favorite.length() <= 60) {
-                botSetPref(WA_BOT_FAVORITE, favorite);
-                botSay("Noté : " + favorite + ".");
-                return true;
-            }
-        }
-        return false;
+        botSay(result.reply);
+        return true;
     }
 
     // Reformulations ELIZA : émotions, envies, opinions.
@@ -2491,246 +2804,16 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    // Calculs simples et conversions, en local.
+    // Calculs, pourcentages et conversions 2.4 : parenthèses,
+    // priorités, augmentations/réductions, unités élargies.
+    // Le moteur est dans WaBotTools, adapté de Claude.
     private boolean botMath(String raw, String command) {
-        boolean explain = hasAny(command, "reflechis", "explique",
-                "etape par etape", "detaille",
-                "comment tu trouves", "montre ton raisonnement",
-                "montre ta reflexion");
-        String expr = raw.toLowerCase(Locale.FRENCH)
-                .replace(",", ".")
-                .replace("divisé par", "/")
-                .replace("divise par", "/")
-                .replace("fois", "*")
-                .replace("multiplié par", "*")
-                .replace("plus", "+")
-                .replace("moins", "-");
-        java.util.regex.Matcher percent = java.util.regex.Pattern
-                .compile("(\\d+(?:\\.\\d+)?)\\s*%\\s*de\\s*"
-                        + "(\\d+(?:\\.\\d+)?)")
-                .matcher(expr);
-        if (percent.find()) {
-            double part = Double.parseDouble(percent.group(1));
-            double whole = Double.parseDouble(percent.group(2));
-            double result = part * whole / 100.0;
-            if (explain) {
-                String text = "🧠 Je réfléchis :\n"
-                        + "1. 1 % de " + formatNumber(whole)
-                        + " = " + formatNumber(whole / 100.0) + ".\n"
-                        + "2. " + formatNumber(part) + " % = "
-                        + formatNumber(part) + " × "
-                        + formatNumber(whole / 100.0) + ".\n"
-                        + "3. Ça fait " + formatNumber(result)
-                        + ". 🧮";
-                rememberMathReflection(raw, text);
-                botSay(text);
-            } else {
-                rememberMathReflection(raw, null);
-                botSay(formatNumber(part) + " % de "
-                        + formatNumber(whole) + " = "
-                        + formatNumber(result) + ". 🧮");
-            }
-            return true;
-        }
-        java.util.regex.Matcher calc = java.util.regex.Pattern
-                .compile("(-?\\d+(?:\\.\\d+)?)\\s*([+\\-*/x])\\s*"
-                        + "(-?\\d+(?:\\.\\d+)?)")
-                .matcher(expr);
-        if (calc.find()
-                && (hasAny(command, "combien", "calcule", "calcul",
-                        "font", "fait", "egal", "resultat")
-                        || expr.trim().matches(
-                                "[\\d\\s+\\-*/x().]+"))) {
-            double a = Double.parseDouble(calc.group(1));
-            double b = Double.parseDouble(calc.group(3));
-            String op = calc.group(2);
-            double result;
-            String symbol = op;
-            if ("+".equals(op)) {
-                result = a + b;
-            } else if ("-".equals(op)) {
-                result = a - b;
-            } else if ("/".equals(op)) {
-                if (b == 0) {
-                    if (explain) {
-                        String text = "🧠 Je réfléchis : diviser "
-                                + "par zéro ne donne aucun nombre "
-                                + "stable, donc je refuse. 🤖";
-                        rememberMathReflection(raw, text);
-                        botSay(text);
-                    } else {
-                        rememberMathReflection(raw, null);
-                        botSay("Diviser par zéro, non. 🤖");
-                    }
-                    return true;
-                }
-                result = a / b;
-                symbol = "÷";
-            } else {
-                result = a * b;
-                symbol = "×";
-            }
-            if (explain) {
-                String check;
-                if ("+".equals(op)) {
-                    check = formatNumber(result) + " − "
-                            + formatNumber(b) + " = "
-                            + formatNumber(a);
-                } else if ("-".equals(op)) {
-                    check = formatNumber(result) + " + "
-                            + formatNumber(b) + " = "
-                            + formatNumber(a);
-                } else if ("/".equals(op)) {
-                    check = formatNumber(result) + " × "
-                            + formatNumber(b) + " ≈ "
-                            + formatNumber(a);
-                } else {
-                    check = formatNumber(result) + " ÷ "
-                            + formatNumber(b) + " = "
-                            + formatNumber(a);
-                }
-                String text = "🧠 Je réfléchis :\n"
-                        + "1. Je lis : " + formatNumber(a) + " "
-                        + symbol + " " + formatNumber(b) + ".\n"
-                        + "2. Je calcule : " + formatNumber(result)
-                        + ".\n"
-                        + "3. Je vérifie : " + check + ". 🧮";
-                rememberMathReflection(raw, text);
-                botSay(text);
-            } else {
-                rememberMathReflection(raw, null);
-                botSay(formatNumber(a) + " " + symbol + " "
-                        + formatNumber(b) + " = "
-                        + formatNumber(result) + ". 🧮");
-            }
-            return true;
-        }
-        // Conversions courantes.
-        java.util.regex.Matcher conv = java.util.regex.Pattern
-                .compile("(\\d+(?:\\.\\d+)?)\\s*"
-                        + "(km|kilometres|miles|kg|kilos|livres|"
-                        + "cm|centimetres|pouces|litres|ml|"
-                        + "degres|°c|celsius|fahrenheit|heures|"
-                        + "minutes|secondes|jours|semaines|mois|ans)")
-                .matcher(command);
-        if (conv.find() && hasAny(command, "convert", "en ",
-                "combien", "ca fait", "egal")) {
-            double value = Double.parseDouble(conv.group(1));
-            String unit = conv.group(2);
-            String answer = null;
-            if (unit.equals("km") || unit.equals("kilometres")) {
-                answer = formatNumber(value) + " km = "
-                        + formatNumber(value * 0.621371) + " miles.";
-            } else if (unit.equals("miles")) {
-                answer = formatNumber(value) + " miles = "
-                        + formatNumber(value * 1.60934) + " km.";
-            } else if (unit.equals("kg") || unit.equals("kilos")) {
-                answer = formatNumber(value) + " kg = "
-                        + formatNumber(value * 2.20462) + " livres.";
-            } else if (unit.equals("livres")) {
-                answer = formatNumber(value) + " livres = "
-                        + formatNumber(value * 0.453592) + " kg.";
-            } else if (unit.equals("cm")
-                    || unit.equals("centimetres")) {
-                answer = formatNumber(value) + " cm = "
-                        + formatNumber(value / 2.54) + " pouces.";
-            } else if (unit.equals("pouces")) {
-                answer = formatNumber(value) + " pouces = "
-                        + formatNumber(value * 2.54) + " cm.";
-            } else if (unit.equals("litres")) {
-                answer = formatNumber(value) + " litres = "
-                        + formatNumber(value * 1000) + " ml.";
-            } else if (unit.equals("ml")) {
-                answer = formatNumber(value) + " ml = "
-                        + formatNumber(value / 1000.0) + " litres.";
-            } else if (unit.equals("degres") || unit.equals("°c")
-                    || unit.equals("celsius")) {
-                answer = formatNumber(value) + " °C = "
-                        + formatNumber(value * 9.0 / 5.0 + 32)
-                        + " °F.";
-            } else if (unit.equals("fahrenheit")) {
-                answer = formatNumber(value) + " °F = "
-                        + formatNumber((value - 32) * 5.0 / 9.0)
-                        + " °C.";
-            } else if (unit.equals("heures")) {
-                answer = formatNumber(value) + " h = "
-                        + formatNumber(value * 60) + " minutes = "
-                        + formatNumber(value * 3600) + " secondes.";
-            } else if (unit.equals("minutes")) {
-                answer = formatNumber(value) + " minutes = "
-                        + formatNumber(value * 60) + " secondes.";
-            } else if (unit.equals("secondes")) {
-                answer = formatNumber(value) + " secondes = "
-                        + formatNumber(value / 60.0) + " minutes.";
-            } else if (unit.equals("jours")) {
-                answer = formatNumber(value) + " jours = "
-                        + formatNumber(value * 24) + " heures.";
-            } else if (unit.equals("semaines")) {
-                answer = formatNumber(value) + " semaines = "
-                        + formatNumber(value * 7) + " jours.";
-            } else if (unit.equals("mois")) {
-                answer = formatNumber(value) + " mois ≈ "
-                        + formatNumber(value * 30.44) + " jours.";
-            } else if (unit.equals("ans")) {
-                answer = formatNumber(value) + " ans ≈ "
-                        + formatNumber(value * 365.25) + " jours.";
-            }
-            if (answer != null) {
-                if (explain) {
-                    String text = "🧠 Je réfléchis :\n"
-                            + "1. Conversion : "
-                            + conversionFormula(unit) + ".\n"
-                            + "2. J'applique à "
-                            + formatNumber(value) + ".\n"
-                            + "3. " + answer + " 🧮";
-                    rememberMathReflection(raw, text);
-                    botSay(text);
-                } else {
-                    rememberMathReflection(raw, null);
-                    botSay(answer + " 🧮");
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private String conversionFormula(String unit) {
-        if (unit.equals("km") || unit.equals("kilometres")) {
-            return "miles = km × 0,621371";
-        }
-        if (unit.equals("miles")) return "km = miles × 1,60934";
-        if (unit.equals("kg") || unit.equals("kilos")) {
-            return "livres = kg × 2,20462";
-        }
-        if (unit.equals("livres")) return "kg = livres × 0,453592";
-        if (unit.equals("cm") || unit.equals("centimetres")) {
-            return "pouces = cm ÷ 2,54";
-        }
-        if (unit.equals("pouces")) return "cm = pouces × 2,54";
-        if (unit.equals("litres")) return "ml = litres × 1 000";
-        if (unit.equals("ml")) return "litres = ml ÷ 1 000";
-        if (unit.equals("degres") || unit.equals("°c")
-                || unit.equals("celsius")) {
-            return "°F = °C × 9/5 + 32";
-        }
-        if (unit.equals("fahrenheit")) {
-            return "°C = (°F − 32) × 5/9";
-        }
-        if (unit.equals("heures")) {
-            return "minutes = heures × 60, secondes = heures × 3 600";
-        }
-        if (unit.equals("minutes")) {
-            return "secondes = minutes × 60";
-        }
-        if (unit.equals("secondes")) {
-            return "minutes = secondes ÷ 60";
-        }
-        if (unit.equals("jours")) return "heures = jours × 24";
-        if (unit.equals("semaines")) return "jours = semaines × 7";
-        if (unit.equals("mois")) return "jours ≈ mois × 30,44";
-        if (unit.equals("ans")) return "jours ≈ ans × 365,25";
-        return "facteur de conversion connu";
+        WaBotTools.Result result = WaBotTools.handle(raw, command);
+        if (result == null) return false;
+        rememberMathReflection(raw,
+                result.explained ? result.text : null);
+        botSay(result.text);
+        return true;
     }
 
     private void rememberMathReflection(String raw, String explained) {
@@ -2749,20 +2832,6 @@ public class MainActivity extends Activity {
                     .putString(WA_BOT_LAST_REFLECTION, "")
                     .apply();
         }
-    }
-
-    private String formatNumber(double value) {
-        if (value == Math.floor(value) && Math.abs(value) < 1e15) {
-            return String.valueOf((long) value);
-        }
-        String text = String.format(Locale.FRENCH, "%.4f", value);
-        while (text.contains(",") && text.endsWith("0")) {
-            text = text.substring(0, text.length() - 1);
-        }
-        if (text.endsWith(",")) {
-            text = text.substring(0, text.length() - 1);
-        }
-        return text;
     }
 
     // Charabia, frappes aléatoires, emojis seuls, messages
@@ -3264,15 +3333,13 @@ public class MainActivity extends Activity {
     }
 
     // ----------------------------------------------------------
-    // Mini modèle de langage local (v2.0) : chaîne de Markov
-    // d'ordre 2. Il apprend uniquement des phrases écrites à
-    // WA-Bot dans ce chat, jamais des conversations WhatsApp.
-    // Stockage borné, 100 % sur le téléphone, aucune API.
+    // Grand cerveau local 2.4 : Markov ordre 2 et 3 dans
+    // WaBotLanguageModel. Il apprend uniquement des phrases
+    // écrites à WA-Bot, jamais des conversations WhatsApp.
     // ----------------------------------------------------------
     private static final String WA_BOT_MARKOV = "wa_bot_markov";
     private static final String WA_BOT_MARKOV_SENTENCES =
             "wa_bot_markov_sentences";
-    private static final int MARKOV_MAX_TRANSITIONS = 4000;
     private static final String WA_BOT_REFLECTIONS =
             "wa_bot_reflections";
     private static final String WA_BOT_LAST_REFLECTION =
@@ -3280,156 +3347,16 @@ public class MainActivity extends Activity {
     private static final String WA_BOT_LAST_MATH =
             "wa_bot_last_math";
 
-    private JSONObject markovModel() {
-        SharedPreferences prefs =
-                getSharedPreferences(PREFS, MODE_PRIVATE);
-        String data = prefs.getString(WA_BOT_MARKOV, "");
-        if (data != null && !data.isEmpty()) {
-            try {
-                return new JSONObject(data);
-            } catch (JSONException e) {
-                // Modèle illisible : on repart de l'amorce.
-            }
-        }
-        JSONObject model = new JSONObject();
-        seedMarkov(model);
-        saveMarkov(model);
-        return model;
-    }
-
-    private void saveMarkov(JSONObject model) {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(WA_BOT_MARKOV, model.toString()).apply();
-    }
-
-    private String[] markovTokens(String sentence) {
-        String text = sentence == null ? ""
-                : sentence.toLowerCase(Locale.FRENCH);
-        text = text.replaceAll("[^a-zàâäéèêëîïôöùûüç0-9' ]", " ");
-        text = text.replaceAll(" +", " ").trim();
-        if (text.isEmpty()) return new String[0];
-        return text.split(" ");
-    }
-
-    private void trainMarkov(JSONObject model, String sentence,
-                             int weight) {
-        String[] words = markovTokens(sentence);
-        if (words.length < 2) return;
-        String[] seq = new String[words.length + 3];
-        seq[0] = "^";
-        seq[1] = "^";
-        System.arraycopy(words, 0, seq, 2, words.length);
-        seq[seq.length - 1] = "$";
-        try {
-            for (int i = 0; i + 2 < seq.length; i++) {
-                String pair = seq[i] + " " + seq[i + 1];
-                JSONObject nexts = model.optJSONObject(pair);
-                if (nexts == null) {
-                    nexts = new JSONObject();
-                    model.put(pair, nexts);
-                }
-                nexts.put(seq[i + 2],
-                        nexts.optInt(seq[i + 2], 0) + weight);
-            }
-        } catch (JSONException e) {
-            // Apprentissage facultatif, jamais bloquant.
-        }
-    }
-
-    private int markovTransitions(JSONObject model) {
-        int total = 0;
-        java.util.Iterator<String> pairs = model.keys();
-        while (pairs.hasNext()) {
-            JSONObject nexts = model.optJSONObject(pairs.next());
-            if (nexts != null) total += nexts.length();
-        }
-        return total;
-    }
-
-    private void pruneMarkov(JSONObject model) {
-        // Élagage des transitions les plus rares (compteur 1),
-        // jusqu'à repasser sous le plafond.
-        try {
-            int guard = 0;
-            while (markovTransitions(model) > MARKOV_MAX_TRANSITIONS
-                    && guard < 20) {
-                guard++;
-                ArrayList<String> pairs = new ArrayList<String>();
-                java.util.Iterator<String> keys = model.keys();
-                while (keys.hasNext()) pairs.add(keys.next());
-                for (int i = 0; i < pairs.size(); i++) {
-                    JSONObject nexts =
-                            model.optJSONObject(pairs.get(i));
-                    if (nexts == null) continue;
-                    ArrayList<String> words =
-                            new ArrayList<String>();
-                    java.util.Iterator<String> nk = nexts.keys();
-                    while (nk.hasNext()) words.add(nk.next());
-                    for (int j = 0; j < words.size(); j++) {
-                        if (nexts.optInt(words.get(j), 0) <= guard) {
-                            nexts.remove(words.get(j));
-                        }
-                    }
-                    if (nexts.length() == 0) {
-                        model.remove(pairs.get(i));
-                    }
-                }
-            }
-        } catch (Exception e) {
-            // Élagage facultatif.
-        }
-    }
-
-    // Apprend d'une phrase écrite à WA-Bot. Poids 3 : ses
-    // phrases prennent vite le dessus sur l'amorce.
     private void learnFromUser(String raw) {
-        String[] words = markovTokens(raw);
-        if (words.length < 3 || words.length > 40) return;
-        int letters = 0;
-        int vowels = 0;
-        for (int i = 0; i < words.length; i++) {
-            for (int j = 0; j < words[i].length(); j++) {
-                char c = words[i].charAt(j);
-                if (c >= 'a' && c <= 'z') {
-                    letters++;
-                    if ("aeiouy".indexOf(c) >= 0) vowels++;
-                }
-            }
+        WaBotLanguageModel model = botLanguage();
+        if (model.learn(raw)) {
+            // Ancien format synchronisé de temps en temps pour
+            // les sauvegardes et un éventuel retour en arrière,
+            // sans payer sa sérialisation à chaque phrase.
+            saveBotLanguage(model.learnedPhrases() % 20 == 0);
         }
-        // Pas d'apprentissage sur le charabia de clavier.
-        if (letters < 8 || vowels * 100 / Math.max(1, letters) < 18) {
-            return;
-        }
-        JSONObject model = markovModel();
-        trainMarkov(model, raw, 3);
-        pruneMarkov(model);
-        saveMarkov(model);
-        SharedPreferences prefs =
-                getSharedPreferences(PREFS, MODE_PRIVATE);
-        prefs.edit().putInt(WA_BOT_MARKOV_SENTENCES,
-                prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0) + 1).apply();
     }
 
-    private String markovPickNext(JSONObject nexts,
-                                  java.util.Random random) {
-        if (nexts == null || nexts.length() == 0) return null;
-        int total = 0;
-        java.util.Iterator<String> keys = nexts.keys();
-        while (keys.hasNext()) {
-            total += Math.max(1, nexts.optInt(keys.next(), 1));
-        }
-        int roll = random.nextInt(Math.max(1, total));
-        keys = nexts.keys();
-        while (keys.hasNext()) {
-            String word = keys.next();
-            roll -= Math.max(1, nexts.optInt(word, 1));
-            if (roll < 0) return word;
-        }
-        return null;
-    }
-
-    // Réflexion avant de parler (v2.1) : générer plusieurs
-    // candidates, les noter, se relire, garder la meilleure.
     private void countReflection() {
         SharedPreferences prefs =
                 getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -3437,187 +3364,20 @@ public class MainActivity extends Activity {
                 prefs.getInt(WA_BOT_REFLECTIONS, 0) + 1).apply();
     }
 
-    private String generateMarkovCandidate(JSONObject model,
-                                           java.util.Random random) {
-        ArrayList<String> out = new ArrayList<String>();
-        HashSet<String> seenPairs = new HashSet<String>();
-        String w1 = "^";
-        String w2 = "^";
-        for (int step = 0; step < 14; step++) {
-            String pair = w1 + " " + w2;
-            if (!seenPairs.add(pair) && out.size() >= 4) break;
-            String next = markovPickNext(
-                    model.optJSONObject(pair), random);
-            if (next == null || "$".equals(next)) break;
-            if (out.size() >= 2
-                    && next.equals(out.get(out.size() - 1))
-                    && next.equals(out.get(out.size() - 2))) {
-                break;
-            }
-            out.add(next);
-            w1 = w2;
-            w2 = next;
-        }
-        if (out.size() < 3) return null;
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; i < out.size(); i++) {
-            if (i > 0) text.append(" ");
-            text.append(out.get(i));
-        }
-        String sentence = capitalizeFirst(text.toString());
-        return sentence + (random.nextInt(6) == 0 ? " !" : ".");
-    }
-
-    // Note une candidate : longueur, variété, transitions
-    // fortes (mots de Vioue), pas de boucle ni de charabia.
-    private int scoreMarkovSentence(JSONObject model,
-                                    String sentence) {
-        String[] words = markovTokens(sentence);
-        if (words.length < 3) return -50;
-        int score = 0;
-        if (words.length >= 5 && words.length <= 9) score += 30;
-        else if (words.length == 4 || words.length <= 11) score += 18;
-        else score += 5;
-        HashSet<String> unique = new HashSet<String>();
-        int letters = 0;
-        int vowels = 0;
-        for (int i = 0; i < words.length; i++) {
-            unique.add(words[i]);
-            if (i > 0 && words[i].equals(words[i - 1])) score -= 15;
-            for (int j = 0; j < words[i].length(); j++) {
-                char c = words[i].charAt(j);
-                if (c >= 'a' && c <= 'z') {
-                    letters++;
-                    if ("aeiouy".indexOf(c) >= 0) vowels++;
-                }
-            }
-        }
-        score += (int) (20.0 * unique.size() / words.length);
-        double vowelRatio = letters == 0 ? 0
-                : (double) vowels / letters;
-        if (vowelRatio >= 0.28 && vowelRatio <= 0.58) score += 10;
-        else if (vowelRatio < 0.18) score -= 20;
-        // Transitions : poids appris, paires répétées pénalisées.
-        String[] seq = new String[words.length + 3];
-        seq[0] = "^";
-        seq[1] = "^";
-        System.arraycopy(words, 0, seq, 2, words.length);
-        seq[seq.length - 1] = "$";
-        HashSet<String> pairs = new HashSet<String>();
-        int strong = 0;
-        for (int i = 0; i + 2 < seq.length; i++) {
-            String pair = seq[i] + " " + seq[i + 1];
-            if (!pairs.add(pair)) score -= 12;
-            JSONObject nexts = model.optJSONObject(pair);
-            int weight = nexts == null ? 0
-                    : nexts.optInt(seq[i + 2], 0);
-            score += Math.min(6, weight * 2);
-            if (weight >= 3) strong++;
-        }
-        score += Math.min(16, strong * 4);
-        if (sentence.endsWith(".") || sentence.endsWith("!")) {
-            score += 5;
-        }
-        return score;
-    }
-
     private String generateMarkovSentence() {
-        JSONObject model = markovModel();
-        java.util.Random random = new java.util.Random(
-                System.nanoTime());
-        ArrayList<String> candidates = new ArrayList<String>();
-        ArrayList<Integer> scores = new ArrayList<Integer>();
-        // Se relire : si toutes les candidates sont faibles,
-        // on régénère une deuxième série avant de parler.
-        for (int attempt = 0; attempt < 2; attempt++) {
-            for (int i = 0; i < 8; i++) {
-                String candidate =
-                        generateMarkovCandidate(model, random);
-                if (candidate == null
-                        || candidates.contains(candidate)) {
-                    continue;
-                }
-                candidates.add(candidate);
-                scores.add(Integer.valueOf(
-                        scoreMarkovSentence(model, candidate)));
-            }
-            int best = -1000;
-            for (int i = 0; i < scores.size(); i++) {
-                if (scores.get(i).intValue() > best) {
-                    best = scores.get(i).intValue();
-                }
-            }
-            if (best >= 45 || candidates.size() >= 12) break;
-        }
+        return generateMarkovSentence(true);
+    }
+
+    private String generateMarkovSentence(boolean preferLearned) {
+        WaBotLanguageModel.Generation generation =
+                botLanguage().generate(preferLearned);
         countReflection();
-        if (candidates.isEmpty()) {
-            String baby = "Je suis encore un bébé modèle, "
-                    + "parle-moi plus et je grandirai.";
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString(WA_BOT_LAST_REFLECTION,
-                            "🧠 J'ai essayé, mais je connais "
-                                    + "encore trop peu de mots.")
-                    .putString(WA_BOT_LAST_MATH, "")
-                    .apply();
-            return baby;
-        }
-        // Tri décroissant par note.
-        for (int i = 0; i < candidates.size(); i++) {
-            for (int j = i + 1; j < candidates.size(); j++) {
-                if (scores.get(j).intValue()
-                        > scores.get(i).intValue()) {
-                    String tmpText = candidates.get(i);
-                    candidates.set(i, candidates.get(j));
-                    candidates.set(j, tmpText);
-                    Integer tmpScore = scores.get(i);
-                    scores.set(i, scores.get(j));
-                    scores.set(j, tmpScore);
-                }
-            }
-        }
-        StringBuilder reflection = new StringBuilder();
-        reflection.append("🧠 J'ai envisagé ")
-                .append(candidates.size()).append(" phrases :");
-        int shown = Math.min(3, candidates.size());
-        for (int i = 0; i < shown; i++) {
-            reflection.append("\n").append(i + 1).append(". « ")
-                    .append(candidates.get(i)).append(" » (note ")
-                    .append(scores.get(i)).append(")");
-        }
-        reflection.append("\nJe garde la 1re : longueur ok, "
-                + "pas de boucle, transitions fortes.");
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(WA_BOT_LAST_REFLECTION,
-                        reflection.toString())
+                        generation.reflection)
                 .putString(WA_BOT_LAST_MATH, "")
                 .apply();
-        return candidates.get(0);
-    }
-
-    private String capitalizeFirst(String text) {
-        if (text == null || text.isEmpty()) return text;
-        return text.substring(0, 1).toUpperCase(Locale.FRENCH)
-                + text.substring(1);
-    }
-
-    private int markovVocabulary(JSONObject model) {
-        HashSet<String> vocab = new HashSet<String>();
-        java.util.Iterator<String> pairs = model.keys();
-        while (pairs.hasNext()) {
-            String pair = pairs.next();
-            String[] parts = pair.split(" ");
-            for (int i = 0; i < parts.length; i++) {
-                if (!"^".equals(parts[i])) vocab.add(parts[i]);
-            }
-            JSONObject nexts = model.optJSONObject(pair);
-            if (nexts == null) continue;
-            java.util.Iterator<String> nk = nexts.keys();
-            while (nk.hasNext()) {
-                String word = nk.next();
-                if (!"$".equals(word)) vocab.add(word);
-            }
-        }
-        return vocab.size();
+        return generation.sentence;
     }
 
     private String markovLevel(int sentences) {
@@ -3716,20 +3476,18 @@ public class MainActivity extends Activity {
                                   ArrayList<String> pros,
                                   ArrayList<String> cons) {
         String normalized = normalizeBot(option);
-        int score = 0;
-        String likes = botPref(WA_BOT_LIKES);
-        String favorite = botPref(WA_BOT_FAVORITE);
-        String dislikes = botPref(WA_BOT_DISLIKES);
-        String mood = normalizeBot(botPref(WA_BOT_MOOD));
-        if (optionOverlap(normalized, likes)
-                || optionOverlap(normalized, favorite)) {
-            score += 3;
-            pros.add("tu m'as dit que tu aimais ça");
+        int score = botMemory().affinityScore(normalized);
+        java.util.List<String> reasons =
+                botMemory().affinityReasons(normalized);
+        for (int i = 0; i < reasons.size(); i++) {
+            String reason = reasons.get(i);
+            if (reason.startsWith("tu n'aimes pas")) {
+                cons.add(reason);
+            } else {
+                pros.add(reason);
+            }
         }
-        if (optionOverlap(normalized, dislikes)) {
-            score -= 3;
-            cons.add("tu m'as dit que tu n'aimais pas ça");
-        }
+        String mood = normalizeBot(botMemory().getMood());
         int hour = Calendar.getInstance()
                 .get(Calendar.HOUR_OF_DAY);
         boolean rest = hasAny(normalized, "dormir", "repos",
@@ -3791,24 +3549,6 @@ public class MainActivity extends Activity {
         return score;
     }
 
-    private boolean optionOverlap(String option, String memory) {
-        if (memory == null || memory.trim().isEmpty()) return false;
-        String normalizedMemory = normalizeBot(memory);
-        if (normalizedMemory.length() > 2
-                && option.contains(normalizedMemory)) {
-            return true;
-        }
-        String[] words = normalizedMemory.split(" ");
-        for (int i = 0; i < words.length; i++) {
-            if (words[i].length() > 3
-                    && (" " + option + " ")
-                            .contains(" " + words[i] + " ")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private String joinReasons(ArrayList<String> reasons) {
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < reasons.size(); i++) {
@@ -3854,15 +3594,8 @@ public class MainActivity extends Activity {
                     + "Exemple : « pizza ou burger ? »");
             return true;
         }
-        JSONObject model = markovModel();
-        HashSet<String> vocab = new HashSet<String>();
-        java.util.Iterator<String> pairs = model.keys();
-        while (pairs.hasNext()) {
-            String[] parts = pairs.next().split(" ");
-            for (int i = 0; i < parts.length; i++) {
-                vocab.add(normalizeBot(parts[i]));
-            }
-        }
+        HashSet<String> vocab =
+                botLanguage().vocabularyNormalized();
         ArrayList<String> prosFirst = new ArrayList<String>();
         ArrayList<String> consFirst = new ArrayList<String>();
         ArrayList<String> prosSecond = new ArrayList<String>();
@@ -3924,13 +3657,13 @@ public class MainActivity extends Activity {
                 "ton apprentissage", "combien de mots",
                 "tu connais combien", "ton modele",
                 "tu apprends comment", "comment tu apprends")) {
-            JSONObject model = markovModel();
-            int sentences = getSharedPreferences(PREFS,
-                    MODE_PRIVATE).getInt(WA_BOT_MARKOV_SENTENCES, 0);
+            WaBotLanguageModel model = botLanguage();
+            int sentences = model.learnedPhrases();
             botSay("Niveau " + markovLevel(sentences) + " : "
                     + sentences + " phrase(s) apprises de toi, "
-                    + markovVocabulary(model) + " mots connus. "
-                    + "Tout reste sur ton téléphone.");
+                    + model.vocabularySize() + " mots connus, "
+                    + "corpus d'amorce " + model.seedPhraseCount()
+                    + " phrases. Tout reste sur ton téléphone.");
             return true;
         }
         if (hasAny(command, "oublie ce que tu as appris",
@@ -3950,17 +3683,8 @@ public class MainActivity extends Activity {
                                 @Override
                                 public void onClick(
                                         DialogInterface d, int w) {
-                                    SharedPreferences prefs =
-                                            getSharedPreferences(
-                                                    PREFS,
-                                                    MODE_PRIVATE);
-                                    prefs.edit()
-                                            .remove(WA_BOT_MARKOV)
-                                            .putInt(
-                                                    WA_BOT_MARKOV_SENTENCES,
-                                                    0)
-                                            .apply();
-                                    markovModel();
+                                    botLanguage().clearLearned();
+                                    saveBotLanguage(true);
                                     botSay("Oublié. Je repars bébé 👶");
                                 }
                             })
@@ -3970,129 +3694,11 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    // Amorce : petit corpus français pour parler dès le
-    // premier jour. Les phrases de Vioue (poids 3) prennent
-    // ensuite le dessus.
-    private void seedMarkov(JSONObject model) {
-        String[] sentences = new String[]{
-                "salut ça va bien et toi",
-                "je vais bien merci et toi",
-                "aujourd'hui il fait beau dehors",
-                "je regarde un film ce soir",
-                "tu veux jouer avec moi",
-                "je suis content de te parler",
-                "on se parle demain matin",
-                "je ne sais pas encore",
-                "c'est une bonne idée ça",
-                "tu as raison je crois",
-                "je préfère rester à la maison",
-                "on va manger une pizza",
-                "j'aime bien la musique douce",
-                "tu écoutes quoi en ce moment",
-                "je joue à un jeu vidéo",
-                "c'est trop bien ce truc",
-                "je suis un peu fatigué ce soir",
-                "demain je me lève tôt",
-                "tu peux me raconter une blague",
-                "je ris toujours à tes blagues",
-                "on a bien rigolé hier",
-                "je te réponds tout de suite",
-                "attends je regarde mon téléphone",
-                "j'ai reçu plein de messages",
-                "tu as vu le dernier épisode",
-                "je finis mon travail et je rentre",
-                "on part en vacances bientôt",
-                "j'adore les chats et les chiens",
-                "le soleil brille sur la ville",
-                "je bois un verre d'eau",
-                "tu veux un café ou un thé",
-                "je code une nouvelle fonction",
-                "ça marche enfin c'est génial",
-                "il y a un petit bug ici",
-                "je corrige ça tout de suite",
-                "on teste la nouvelle version",
-                "tu es mon meilleur ami",
-                "je te fais confiance tu sais",
-                "merci pour ton aide précieuse",
-                "de rien avec grand plaisir",
-                "je pense à toi souvent",
-                "tu me manques un peu",
-                "on se voit ce week end",
-                "je prépare un bon repas",
-                "c'est délicieux merci beaucoup",
-                "je vais courir dans le parc",
-                "le sport ça fait du bien",
-                "je lis un livre passionnant",
-                "tu connais cette chanson là",
-                "je chante sous la douche",
-                "on danse comme des fous",
-                "je rêve de voyager loin",
-                "la mer est calme aujourd'hui",
-                "je regarde les étoiles ce soir",
-                "tu as un beau sourire",
-                "je suis fier de toi",
-                "on avance petit à petit",
-                "chaque jour je progresse un peu",
-                "je retiens tout ce que tu dis",
-                "parle moi de ta journée",
-                "raconte moi un souvenir drôle",
-                "je t'écoute je suis là",
-                "prends ton temps tranquille",
-                "respire un coup ça va aller",
-                "je suis là si tu veux",
-                "on trouve une solution ensemble",
-                "c'est pas grave on recommence",
-                "tu apprends vite c'est impressionnant",
-                "je grandis à chaque phrase",
-                "tes mots me rendent plus fort",
-                "je parle comme un petit robot",
-                "bientôt je parlerai comme toi",
-                "continue de me parler souvent",
-                "j'aime nos discussions du soir",
-                "tu es gentil avec moi",
-                "je garde tes secrets précieusement",
-                "tout reste sur ton téléphone",
-                "personne ne lit nos phrases",
-                "c'est notre petit coin à nous",
-                "allez on y va ensemble",
-                "bonne nuit dors bien fort",
-                "à demain mon ami robot",
-                "je veille pendant que tu dors",
-                "le matin je suis en forme",
-                "un nouveau jour commence bien"};
-        for (int i = 0; i < sentences.length; i++) {
-            trainMarkov(model, sentences[i], 1);
-        }
-        String[] starts = new String[]{
-                "je vais", "tu vas", "on va", "je veux",
-                "je regarde", "tu regardes", "on regarde",
-                "je joue", "tu joues", "je mange", "on mange",
-                "je pars", "tu pars", "je reste", "on reste",
-                "je préfère", "j'aime", "tu aimes"};
-        String[] middles = new String[]{
-                "à la maison", "avec mes amis", "tranquillement",
-                "ce soir", "demain matin", "sans me presser",
-                "avec le sourire", "dans le calme",
-                "près de la fenêtre", "sous le soleil"};
-        String[] ends = new String[]{
-                "et ça me fait du bien", "comme toujours",
-                "sans penser à rien", "et je suis content",
-                "pour me reposer un peu", "avec toi si tu veux"};
-        for (int i = 0; i < starts.length; i++) {
-            for (int j = 0; j < middles.length; j++) {
-                trainMarkov(model,
-                        starts[i] + " " + middles[j], 1);
-                trainMarkov(model, starts[i] + " " + middles[j]
-                        + " " + ends[(i + j) % ends.length], 1);
-            }
-        }
-    }
-
     // Relances et repli : jamais un « je n'ai pas compris » sec.
     private void botFallback(String raw, String command) {
         logBotUnknown(raw);
-        String topic = botPref(WA_BOT_TOPIC);
-        String likes = botPref(WA_BOT_LIKES);
+        String topic = botMemory().latestTopic();
+        String likes = botMemory().firstLike();
         String name = botUserName();
         String echo = raw.length() > 60
                 ? raw.substring(0, 60) + "…" : raw;
@@ -4117,11 +3723,61 @@ public class MainActivity extends Activity {
         botSay(reply);
     }
 
-    // Point d'entrée tardif : sujets, culture générale, charabia,
-    // fautes de frappe, questions génériques, puis repli vivant.
+    // Point d'entrée tardif : sujets historiques, relance de
+    // sujet, classifieur d'intentions WA Companion, 81 sujets
+    // adaptés de Claude, charabia, fautes, puis repli vivant.
     private boolean botBrainLate(String raw, String command) {
         if (botGeneralKnowledge(command)) return true;
         if (botTopics(command)) return true;
+
+        if (command.split(" ").length <= 3) {
+            String followUp = WaBotTopics.followUp(
+                    botMemory().latestTopic(), command);
+            if (followUp != null) {
+                botSay(followUp);
+                return true;
+            }
+        }
+
+        WaBotIntentModel.Result intent =
+                botIntent().classify(command);
+        if (intent != null && intent.confidence >= 0.34
+                && intent.margin >= 0.08) {
+            if (executeBotIntent(intent.intent, false)) {
+                return true;
+            }
+            setBotPending("intent:" + intent.intent);
+            botSay("Tu veux que je " + intent.label
+                    + " ? Dis « oui ».");
+            return true;
+        }
+        if (intent != null && intent.confidence >= 0.24
+                && intent.margin >= 0.04) {
+            setBotPending("intent:" + intent.intent);
+            botSay("Tu veux que je " + intent.label
+                    + " ? Dis « oui ».");
+            return true;
+        }
+
+        WaBotTopics.Match match = WaBotTopics.detect(command);
+        if (match != null) {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            int variant = prefs.getInt(WA_BOT_VARIANT, 0);
+            prefs.edit().putInt(WA_BOT_VARIANT, variant + 1)
+                    .apply();
+            String reply = WaBotTopics.reply(match, variant,
+                    prefs.getString(WA_BOT_LAST_TOPIC_REPLY, ""));
+            if (reply != null) {
+                botMemory().addRecentTopic(match.topic);
+                saveBotMemory();
+                prefs.edit().putString(WA_BOT_LAST_TOPIC_REPLY,
+                        reply).apply();
+                botSay(reply);
+                return true;
+            }
+        }
+
         if (command.startsWith("pourquoi")) {
             botSay(pickBot("Toi, tu en penses quoi ?",
                     "Bonne question. Je sèche, désolé.",
@@ -4149,22 +3805,65 @@ public class MainActivity extends Activity {
 
     private void confirmBotGroupAction(final String action) {
         boolean readAction = "read".equals(action);
+        ArrayList<Conversation> conversations =
+                buildConversations(loadNotifications());
+        long cutoff = System.currentTimeMillis()
+                - 7L * 24L * 60L * 60L * 1000L;
+        ArrayList<String> impacted = new ArrayList<String>();
+        for (int i = 0; i < conversations.size(); i++) {
+            Conversation conversation = conversations.get(i);
+            boolean hit = readAction
+                    ? conversation.todo
+                    : !conversation.todo && !conversation.archived
+                            && !conversation.pinned
+                            && conversation.latest.time < cutoff;
+            if (hit) {
+                impacted.add(discreetMode
+                        ? "conversation masquée"
+                        : displayName(conversation));
+            }
+        }
+        if (impacted.isEmpty()) {
+            String message = readAction
+                    ? "Rien à marquer : 0 conversation à répondre."
+                    : "Rien à archiver : 0 conversation lue, "
+                            + "non épinglée et inactive depuis "
+                            + "plus de 7 jours.";
+            setBotResponse(message);
+            toast(message);
+            rebuildBotView();
+            return;
+        }
+        StringBuilder examples = new StringBuilder();
+        int shown = Math.min(3, impacted.size());
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) examples.append(", ");
+            examples.append(impacted.get(i));
+        }
+        if (impacted.size() > shown) {
+            examples.append(" et ")
+                    .append(impacted.size() - shown).append(" autre(s)");
+        }
+        String message = readAction
+                ? impacted.size() + " conversation(s) passeront "
+                        + "en lues : " + examples
+                        + ". WhatsApp ne sera pas modifié."
+                : impacted.size() + " conversation(s) lue(s), "
+                        + "non épinglée(s) et inactive(s) depuis "
+                        + "plus de 7 jours seront archivées : "
+                        + examples
+                        + ". WhatsApp ne sera pas modifié.";
         new AlertDialog.Builder(this)
                 .setTitle(readAction
                         ? "Tout marquer comme lu ?"
                         : "Archiver les anciennes conversations lues ?")
-                .setMessage(readAction
-                        ? "Toutes les conversations locales passeront "
-                                + "en lues. WhatsApp ne sera pas modifié."
-                        : "Les conversations lues, non épinglées et "
-                                + "inactives depuis plus de 7 jours seront "
-                                + "archivées localement. WhatsApp ne sera "
-                                + "pas modifié.")
+                .setMessage(message)
                 .setNegativeButton("Annuler", null)
                 .setPositiveButton("Confirmer",
                         new DialogInterface.OnClickListener() {
                             @Override
-                            public void onClick(DialogInterface d, int w) {
+                            public void onClick(DialogInterface d,
+                                                int w) {
                                 runBotGroupAction(action);
                             }
                         })
@@ -4213,25 +3912,83 @@ public class MainActivity extends Activity {
         toast(response);
     }
 
+    /**
+     * Conseil basé sur les vraies données locales, pas une phrase
+     * générique : permission, attente la plus ancienne, doublons,
+     * mémoire, grosses bulles, sauvegarde, organisation.
+     */
     private String currentBotAdvice() {
-        String[] advice = new String[]{
-                "Épingle tes conversations importantes, elles "
-                        + "restent en haut.",
-                "Archive au lieu de supprimer : mémoire gardée, "
-                        + "bruit en moins.",
-                "Réponds depuis WA Companion pour garder ta "
-                        + "réponse en bulle.",
-                "Le filtre À répondre, le matin, ça trie tout.",
-                "Renomme les groupes flous, tu les retrouveras "
-                        + "plus vite.",
-                "Exporte ta mémoire dans tes notes de temps "
-                        + "en temps.",
-                "Mode discret dans les transports ou en classe.",
-                "Je propose, tu décides : rien sans ton tap."
-        };
-        int index = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getInt(WA_BOT_ADVICE_INDEX, 0);
-        return advice[Math.abs(index) % advice.length];
+        int[] counts = botCounts();
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        ArrayList<String> advice = new ArrayList<String>();
+        if (!hasNotificationAccess()) {
+            advice.add("Active l'accès aux notifications : sans lui, "
+                    + "je ne vois aucun nouveau message.");
+        }
+        Conversation oldest = oldestTodoConversation();
+        if (counts[2] > 0 && oldest != null) {
+            advice.add(counts[2] + " conversation(s) à répondre. "
+                    + "La plus ancienne : "
+                    + (discreetMode ? "masquée (mode discret)"
+                            : displayName(oldest))
+                    + ", depuis le "
+                    + formatFullTime(oldest.latest.time) + ".");
+        }
+        if (counts[8] > 0) {
+            advice.add(counts[8] + " doublon(s) exact(s) à nettoyer : "
+                    + "dis « nettoie les doublons », je te montrerai "
+                    + "le nombre avant confirmation.");
+        }
+        int memoryPercent = counts[1] * 100 / MAX_HISTORY_ITEMS;
+        if (memoryPercent >= 80) {
+            advice.add("Mémoire locale à " + memoryPercent + " % ("
+                    + counts[1] + "/" + MAX_HISTORY_ITEMS
+                    + ") : exporte-la dans tes notes, puis archive "
+                    + "les anciennes conversations lues.");
+        } else if (counts[1] > 0) {
+            advice.add("Mémoire locale : " + counts[1] + "/"
+                    + MAX_HISTORY_ITEMS + " éléments (" + memoryPercent
+                    + " %). Elle est sauvegardée automatiquement.");
+        }
+        if (counts[7] > 0) {
+            advice.add(counts[7] + " grosse(s) bulle(s) multi-lignes : "
+                    + "ce sont des notifications regroupées par "
+                    + "WhatsApp, pas des messages perdus.");
+        }
+        long backupTime = prefs.getLong(AUTO_BACKUP_TIME, 0);
+        long weekMs = 7L * 24L * 60L * 60L * 1000L;
+        if (backupTime <= 0
+                || System.currentTimeMillis() - backupTime > weekMs) {
+            advice.add("Ta sauvegarde automatique date de plus d'une "
+                    + "semaine ou n'existe pas : dis « sauvegarde ».");
+        }
+        if (counts[3] > 0 && counts[5] == 0) {
+            advice.add("Tu as " + counts[3] + " groupe(s) et aucune "
+                    + "conversation épinglée : épingle les importantes, "
+                    + "elles restent en haut.");
+        }
+        if (counts[4] > 0) {
+            advice.add(counts[4] + " conversation(s) archivée(s) : "
+                    + "mémoire gardée, bruit en moins. "
+                    + "Dis « ouvre les archivées » pour les revoir.");
+        }
+        if (!discreetMode) {
+            advice.add("Dans les transports ou en classe, le mode "
+                    + "discret masque les aperçus. Dis « mode discret ».");
+        }
+        int learned = prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0);
+        if (learned < 50) {
+            advice.add("Je suis niveau " + markovLevel(learned)
+                    + " (" + learned + " phrases apprises) : parle-moi "
+                    + "normalement, je retiens ton style en local.");
+        }
+        advice.add("Réponds depuis WA Companion quand tu peux : "
+                + "ta réponse reste en bulle dans l'historique local.");
+        advice.add("Je propose, tu décides : aucune action groupée "
+                + "sans confirmation chiffrée.");
+        int index = prefs.getInt(WA_BOT_ADVICE_INDEX, 0);
+        return advice.get(Math.abs(index) % advice.size());
     }
 
     private int countLines(String text) {
@@ -4272,9 +4029,10 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Nettoyer les doublons ?")
                 .setMessage("WA-Bot va retirer " + duplicates
-                        + " élément(s) strictement identique(s) de "
-                        + "l'historique local. WhatsApp ne sera pas "
-                        + "modifié.")
+                        + " élément(s) strictement identique(s) sur "
+                        + items.size() + " : il en restera "
+                        + (items.size() - duplicates)
+                        + ". WhatsApp ne sera pas modifié.")
                 .setNegativeButton("Annuler", null)
                 .setPositiveButton("Nettoyer",
                         new DialogInterface.OnClickListener() {
@@ -4647,81 +4405,207 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 2.4 : lit d'abord la dernière release GitHub directement.
+     * Les futures versions n'auront plus besoin d'un second push
+     * update.json. Repli sûr sur update.json si l'API échoue.
+     */
     private void checkForUpdate() {
-        if (UPDATE_INFO_URL.isEmpty()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Mises à jour pas encore branchées")
-                    .setMessage("Le bouton est prêt, mais l'hébergement des "
-                            + "versions n'est pas encore créé. Dès qu'il le sera, "
-                            + "ce bouton téléchargera les mises à jour sans "
-                            + "copier-coller.")
-                    .setPositiveButton("Compris", null)
-                    .show();
-            return;
-        }
         toast("Recherche d'une mise à jour...");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                try {
-                    // Anti-cache : GitHub raw peut servir une ancienne
-                    // version du fichier pendant quelques minutes.
-                    HttpURLConnection connection = (HttpURLConnection)
-                            new URL(UPDATE_INFO_URL + "?t="
-                                    + System.currentTimeMillis())
-                                    .openConnection();
-                    connection.setUseCaches(false);
-                    connection.setRequestProperty(
-                            "Cache-Control", "no-cache");
-                    connection.setConnectTimeout(10000);
-                    connection.setReadTimeout(10000);
-                    BufferedReader reader = new BufferedReader(
-                            new InputStreamReader(connection.getInputStream(), "UTF-8"));
-                    StringBuilder body = new StringBuilder();
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        body.append(line);
-                    }
-                    reader.close();
-                    final JSONObject info = new JSONObject(body.toString());
-                    final int remoteCode = info.optInt("versionCode", 0);
-                    final String remoteName = info.optString("versionName", "");
-                    final String apkUrl = info.optString("apkUrl", "");
-                    final String notes = info.optString("notes", "");
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (remoteCode > installedVersionCode()
-                                    && !apkUrl.isEmpty()) {
-                                new AlertDialog.Builder(MainActivity.this)
-                                        .setTitle("Mise à jour " + remoteName)
-                                        .setMessage(notes.isEmpty()
-                                                ? "Une nouvelle version est disponible."
-                                                : notes)
-                                        .setPositiveButton("Télécharger",
-                                                new DialogInterface.OnClickListener() {
-                                                    @Override
-                                                    public void onClick(DialogInterface d, int w) {
-                                                        downloadUpdate(apkUrl);
-                                                    }
-                                                })
-                                        .setNegativeButton("Plus tard", null)
-                                        .show();
-                            } else {
-                                toast("WA Companion est à jour.");
-                            }
-                        }
-                    });
-                } catch (final Exception e) {
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            toast("Impossible de vérifier les mises à jour.");
-                        }
-                    });
+                JSONObject info = fetchLatestReleaseInfo();
+                if (info == null) {
+                    info = fetchUpdateJsonInfo();
                 }
+                if (info == null) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            toast("Impossible de vérifier les "
+                                    + "mises à jour.");
+                        }
+                    });
+                    return;
+                }
+                final int remoteCode = info.optInt("versionCode", 0);
+                final String remoteName =
+                        info.optString("versionName", "");
+                final String apkUrl = info.optString("apkUrl", "");
+                final String notes = info.optString("notes", "");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean newer = remoteCode > 0
+                                ? remoteCode > installedVersionCode()
+                                : compareVersionNames(remoteName,
+                                        installedVersionName()) > 0;
+                        if (newer && !apkUrl.isEmpty()) {
+                            new AlertDialog.Builder(
+                                    MainActivity.this)
+                                    .setTitle("Mise à jour "
+                                            + remoteName)
+                                    .setMessage(notes.isEmpty()
+                                            ? "Une nouvelle version "
+                                                    + "est disponible."
+                                            : notes)
+                                    .setPositiveButton("Télécharger",
+                                            new DialogInterface
+                                                    .OnClickListener() {
+                                                @Override
+                                                public void onClick(
+                                                        DialogInterface d,
+                                                        int w) {
+                                                    downloadUpdate(
+                                                            apkUrl);
+                                                }
+                                            })
+                                    .setNegativeButton("Plus tard",
+                                            null)
+                                    .show();
+                        } else {
+                            toast("WA Companion est à jour.");
+                        }
+                    }
+                });
             }
         }).start();
+    }
+
+    private String fetchText(String url, boolean githubApi)
+            throws Exception {
+        HttpURLConnection connection = (HttpURLConnection)
+                new URL(url).openConnection();
+        connection.setUseCaches(false);
+        connection.setRequestProperty("Cache-Control", "no-cache");
+        connection.setRequestProperty("User-Agent",
+                "WA-Companion-Android");
+        if (githubApi) {
+            connection.setRequestProperty("Accept",
+                    "application/vnd.github+json");
+        }
+        connection.setConnectTimeout(10000);
+        connection.setReadTimeout(10000);
+        int status = connection.getResponseCode();
+        if (status < 200 || status >= 300) {
+            connection.disconnect();
+            return null;
+        }
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(
+                        connection.getInputStream(), "UTF-8"));
+        StringBuilder body = new StringBuilder();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            body.append(line).append("\n");
+            if (body.length() > 300000) break;
+        }
+        reader.close();
+        connection.disconnect();
+        return body.toString();
+    }
+
+    private JSONObject fetchLatestReleaseInfo() {
+        try {
+            String body = fetchText(LATEST_RELEASE_API_URL, true);
+            if (body == null) return null;
+            JSONObject release = new JSONObject(body);
+            if (release.optBoolean("draft", false)
+                    || release.optBoolean("prerelease", false)) {
+                return null;
+            }
+            String tag = release.optString("tag_name", "");
+            String versionName = tag.startsWith("v")
+                    ? tag.substring(1) : tag;
+            JSONArray assets = release.optJSONArray("assets");
+            String apkUrl = "";
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject asset = assets.optJSONObject(i);
+                    if (asset != null
+                            && "WA-Companion.apk".equals(
+                                    asset.optString("name", ""))) {
+                        apkUrl = asset.optString(
+                                "browser_download_url", "");
+                        break;
+                    }
+                }
+            }
+            if (versionName.isEmpty() || apkUrl.isEmpty()) {
+                return null;
+            }
+            int versionCode = 0;
+            try {
+                String gradle = fetchText(BUILD_GRADLE_URL
+                        + "?t=" + System.currentTimeMillis(), false);
+                if (gradle != null) {
+                    java.util.regex.Matcher nameMatcher =
+                            java.util.regex.Pattern.compile(
+                                    "versionName\\s+'([^']+)'")
+                                    .matcher(gradle);
+                    java.util.regex.Matcher codeMatcher =
+                            java.util.regex.Pattern.compile(
+                                    "versionCode\\s+(\\d+)")
+                                    .matcher(gradle);
+                    if (nameMatcher.find() && codeMatcher.find()
+                            && versionName.equals(
+                                    nameMatcher.group(1))) {
+                        versionCode = Integer.parseInt(
+                                codeMatcher.group(1));
+                    }
+                }
+            } catch (Exception ignored) {
+                // Comparaison par versionName en repli.
+            }
+            String notes = release.optString("body", "").trim();
+            if (notes.length() > 600) {
+                notes = notes.substring(0, 600).trim() + "…";
+            }
+            JSONObject info = new JSONObject();
+            info.put("versionCode", versionCode);
+            info.put("versionName", versionName);
+            info.put("apkUrl", apkUrl);
+            info.put("notes", notes);
+            return info;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private JSONObject fetchUpdateJsonInfo() {
+        try {
+            String body = fetchText(UPDATE_INFO_URL + "?t="
+                    + System.currentTimeMillis(), false);
+            return body == null ? null : new JSONObject(body);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private int compareVersionNames(String a, String b) {
+        String[] left = (a == null ? "" : a).split("\\.");
+        String[] right = (b == null ? "" : b).split("\\.");
+        int length = Math.max(left.length, right.length);
+        for (int i = 0; i < length; i++) {
+            int x = i < left.length
+                    ? parseVersionPart(left[i]) : 0;
+            int y = i < right.length
+                    ? parseVersionPart(right[i]) : 0;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private int parseVersionPart(String part) {
+        String digits = part == null ? ""
+                : part.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return 0;
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private JSONObject buildBackupJson() throws JSONException {
@@ -4734,43 +4618,103 @@ public class MainActivity extends Activity {
                 new JSONObject(prefs.getString(CONVERSATION_STATE, "{}")));
         backup.put("accent_color", prefs.getInt("accent_color", WA_GREEN_LIGHT));
         backup.put("discreet_mode", prefs.getBoolean("discreet_mode", false));
-        // Modèle appris de WA-Bot : protégé aussi en cas de
-        // désinstallation, si l'export est réimporté.
-        String markov = prefs.getString(WA_BOT_MARKOV, "");
-        if (markov != null && !markov.isEmpty()) {
-            try {
-                backup.put(WA_BOT_MARKOV, new JSONObject(markov));
-            } catch (JSONException ignored) {
-                // Modèle illisible : sauvegarde sans lui.
-            }
-        }
-        backup.put(WA_BOT_MARKOV_SENTENCES,
-                prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0));
+        // Grand cerveau 2.4 : modèle v2 autoritaire, ancien
+        // format pour les anciennes versions, mémoire des faits.
+        WaBotLanguageModel model = botLanguage();
+        backup.put(WA_BOT_MARKOV_V2, model.exportJson());
+        backup.put(WA_BOT_MARKOV, model.exportLegacyJson());
+        backup.put(WA_BOT_MARKOV_SENTENCES, model.learnedPhrases());
+        backup.put(WA_BOT_MEMORY, botMemory().exportJson());
+        backup.put("wa_bot_memory_legacy", legacyBotMemoryJson(prefs));
         return backup;
     }
 
-    // Restaure le modèle appris si la sauvegarde en contient un.
-    // Anciennes sauvegardes sans ces champs : on ne touche à
-    // rien, l'apprentissage actuel est conservé.
-    private void restoreBotModelFromBackup(JSONObject backup) {
-        if (backup == null) return;
-        JSONObject model = backup.optJSONObject(WA_BOT_MARKOV);
-        if (model == null) {
-            String text = backup.optString(WA_BOT_MARKOV, "");
-            if (text != null && !text.isEmpty()) {
-                try {
-                    model = new JSONObject(text);
-                } catch (JSONException ignored) {
-                    model = null;
-                }
+    private JSONObject legacyBotMemoryJson(SharedPreferences prefs)
+            throws JSONException {
+        JSONObject legacy = new JSONObject();
+        legacy.put(WA_BOT_USER_NAME,
+                prefs.getString(WA_BOT_USER_NAME, ""));
+        legacy.put(WA_BOT_LIKES, prefs.getString(WA_BOT_LIKES, ""));
+        legacy.put(WA_BOT_DISLIKES,
+                prefs.getString(WA_BOT_DISLIKES, ""));
+        legacy.put(WA_BOT_FAVORITE,
+                prefs.getString(WA_BOT_FAVORITE, ""));
+        legacy.put(WA_BOT_MOOD, prefs.getString(WA_BOT_MOOD, ""));
+        legacy.put(WA_BOT_TOPIC, prefs.getString(WA_BOT_TOPIC, ""));
+        return legacy;
+    }
+
+    private JSONObject backupObject(JSONObject backup, String key) {
+        JSONObject object = backup.optJSONObject(key);
+        if (object != null) return object;
+        String text = backup.optString(key, "");
+        if (text != null && !text.isEmpty()) {
+            try {
+                return new JSONObject(text);
+            } catch (Exception ignored) {
+                return null;
             }
         }
-        if (model == null || model.length() == 0) return;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(WA_BOT_MARKOV, model.toString())
-                .putInt(WA_BOT_MARKOV_SENTENCES, Math.max(0,
-                        backup.optInt(WA_BOT_MARKOV_SENTENCES, 0)))
-                .apply();
+        return null;
+    }
+
+    /**
+     * Restaure cerveau et mémoire si la sauvegarde en contient.
+     * Anciennes sauvegardes sans ces champs : on ne touche à
+     * rien, l'apprentissage actuel est conservé.
+     */
+    private synchronized void restoreBotModelFromBackup(
+            JSONObject backup) {
+        if (backup == null) return;
+        JSONObject modelV2 = backupObject(backup, WA_BOT_MARKOV_V2);
+        JSONObject legacyModel = backupObject(backup, WA_BOT_MARKOV);
+        JSONObject memory = backupObject(backup, WA_BOT_MEMORY);
+        JSONObject legacyMemory =
+                backupObject(backup, "wa_bot_memory_legacy");
+        int sentences = Math.max(0,
+                backup.optInt(WA_BOT_MARKOV_SENTENCES, 0));
+        SharedPreferences prefs =
+                getSharedPreferences(PREFS, MODE_PRIVATE);
+        SharedPreferences.Editor editor = prefs.edit();
+        boolean changed = false;
+        if (modelV2 != null && modelV2.length() > 0) {
+            editor.putString(WA_BOT_MARKOV_V2, modelV2.toString());
+            editor.putInt(WA_BOT_MARKOV_SENTENCES, sentences);
+            changed = true;
+        } else if (legacyModel != null && legacyModel.length() > 0) {
+            editor.putString(WA_BOT_MARKOV, legacyModel.toString());
+            editor.remove(WA_BOT_MARKOV_V2);
+            editor.putInt(WA_BOT_MARKOV_SENTENCES, sentences);
+            changed = true;
+        }
+        if (memory != null) {
+            editor.putString(WA_BOT_MEMORY, memory.toString());
+            changed = true;
+        }
+        if (legacyMemory != null) {
+            editor.putString(WA_BOT_USER_NAME,
+                    legacyMemory.optString(WA_BOT_USER_NAME, ""));
+            editor.putString(WA_BOT_LIKES,
+                    legacyMemory.optString(WA_BOT_LIKES, ""));
+            editor.putString(WA_BOT_DISLIKES,
+                    legacyMemory.optString(WA_BOT_DISLIKES, ""));
+            editor.putString(WA_BOT_FAVORITE,
+                    legacyMemory.optString(WA_BOT_FAVORITE, ""));
+            editor.putString(WA_BOT_MOOD,
+                    legacyMemory.optString(WA_BOT_MOOD, ""));
+            editor.putString(WA_BOT_TOPIC,
+                    legacyMemory.optString(WA_BOT_TOPIC, ""));
+            changed = true;
+        }
+        if (!changed) return;
+        editor.apply();
+        botLanguageModel = null;
+        botMemoryModel = null;
+        // Recharge et migre tout de suite, puis resynchronise.
+        botLanguage();
+        saveBotLanguage(true);
+        botMemory();
+        saveBotMemory();
     }
 
     // Copie de secours interne. 2.3 : elle ne bloque plus
@@ -4813,16 +4757,29 @@ public class MainActivity extends Activity {
             if (stateRaw == null) stateRaw = "{}";
             String markovRaw = prefs.getString(WA_BOT_MARKOV, "");
             if (markovRaw == null) markovRaw = "";
+            String markovV2Raw =
+                    prefs.getString(WA_BOT_MARKOV_V2, "");
+            if (markovV2Raw == null) markovV2Raw = "";
+            String memoryRaw = prefs.getString(WA_BOT_MEMORY, "");
+            if (memoryRaw == null) memoryRaw = "";
+            String legacyMemoryRaw =
+                    legacyBotMemoryJson(prefs).toString();
             int sentences =
                     prefs.getInt(WA_BOT_MARKOV_SENTENCES, 0);
-            if (historyRaw.trim().length() <= 2 && sentences == 0) {
+            if (historyRaw.trim().length() <= 2 && sentences == 0
+                    && memoryRaw.trim().length() <= 2) {
                 return;
             }
             String fingerprint = historyRaw.length() + ":"
                     + historyRaw.hashCode() + "|"
                     + stateRaw.length() + ":" + stateRaw.hashCode()
                     + "|" + markovRaw.length() + ":"
-                    + markovRaw.hashCode() + "|" + sentences + "|"
+                    + markovRaw.hashCode() + "|"
+                    + markovV2Raw.length() + ":"
+                    + markovV2Raw.hashCode() + "|"
+                    + memoryRaw.length() + ":" + memoryRaw.hashCode()
+                    + "|" + legacyMemoryRaw.hashCode()
+                    + "|" + sentences + "|"
                     + prefs.getInt("accent_color", WA_GREEN_LIGHT)
                     + "|" + prefs.getBoolean("discreet_mode", false);
             synchronized (this) {
@@ -4834,6 +4791,8 @@ public class MainActivity extends Activity {
             String trimmedHistory = historyRaw.trim();
             String trimmedState = stateRaw.trim();
             String trimmedMarkov = markovRaw.trim();
+            String trimmedMarkovV2 = markovV2Raw.trim();
+            String trimmedMemory = memoryRaw.trim();
             if (trimmedHistory.startsWith("[")
                     && trimmedState.startsWith("{")) {
                 // Réutilise les JSON déjà stockés tels quels :
@@ -4854,6 +4813,16 @@ public class MainActivity extends Activity {
                     builder.append(",\"").append(WA_BOT_MARKOV)
                             .append("\":").append(trimmedMarkov);
                 }
+                if (trimmedMarkovV2.startsWith("{")) {
+                    builder.append(",\"").append(WA_BOT_MARKOV_V2)
+                            .append("\":").append(trimmedMarkovV2);
+                }
+                if (trimmedMemory.startsWith("{")) {
+                    builder.append(",\"").append(WA_BOT_MEMORY)
+                            .append("\":").append(trimmedMemory);
+                }
+                builder.append(",\"wa_bot_memory_legacy\":")
+                        .append(legacyMemoryRaw);
                 builder.append(",\"")
                         .append(WA_BOT_MARKOV_SENTENCES)
                         .append("\":").append(sentences);
@@ -4898,7 +4867,9 @@ public class MainActivity extends Activity {
                 savedHistory = new JSONArray();
             }
             if (savedHistory.length() == 0
-                    && backup.optJSONObject(WA_BOT_MARKOV) == null) {
+                    && backup.optJSONObject(WA_BOT_MARKOV) == null
+                    && backup.optJSONObject(WA_BOT_MARKOV_V2) == null
+                    && backup.optJSONObject(WA_BOT_MEMORY) == null) {
                 return;
             }
             JSONObject state = backup.optJSONObject(CONVERSATION_STATE);
