@@ -462,6 +462,23 @@ public class MainActivity extends Activity {
         return hash;
     }
 
+    private int conversationScrollY() {
+        return conversationBubbleScroll == null
+                ? 0 : conversationBubbleScroll.getScrollY();
+    }
+
+    private boolean conversationWasAtBottom() {
+        if (conversationBubbleScroll == null
+                || conversationBubbleScroll.getChildCount() == 0) {
+            return true;
+        }
+        int contentHeight =
+                conversationBubbleScroll.getChildAt(0).getHeight();
+        int visibleBottom = conversationBubbleScroll.getScrollY()
+                + conversationBubbleScroll.getHeight();
+        return contentHeight - visibleBottom < dp(80);
+    }
+
     // Nouveau message pendant que la conversation est ouverte :
     // on reconstruit les bulles sans perdre saisie ni focus.
     private void refreshOpenConversationIfNeeded(
@@ -488,21 +505,12 @@ public class MainActivity extends Activity {
                 ? null : conversationReplyField.getText().toString();
         boolean hadFocus = conversationReplyField != null
                 && conversationReplyField.hasFocus();
-        boolean wasAtBottom = true;
-        int scrollY = 0;
-        if (conversationBubbleScroll != null
-                && conversationBubbleScroll.getChildCount() > 0) {
-            scrollY = conversationBubbleScroll.getScrollY();
-            int contentHeight =
-                    conversationBubbleScroll.getChildAt(0).getHeight();
-            int visibleBottom = scrollY
-                    + conversationBubbleScroll.getHeight();
-            wasAtBottom = contentHeight - visibleBottom < dp(80);
-        }
-        // Message reçu conversation ouverte : défilement doux
-        // de la position actuelle vers le bas, nouveau message.
+        boolean wasAtBottom = conversationWasAtBottom();
+        int scrollY = conversationScrollY();
+        // Message reçu : rester à sa place si on lit plus haut ;
+        // rester en bas seulement si on y était déjà.
         showConversationDialog(updated, preservedText, hadFocus,
-                true, scrollY, true);
+                wasAtBottom, scrollY);
     }
 
     private void createInterface() {
@@ -6471,16 +6479,6 @@ public class MainActivity extends Activity {
                                         final boolean focusReply,
                                         final boolean scrollToBottom,
                                         final int preservedScrollY) {
-        showConversationDialog(conversation, preservedText, focusReply,
-                scrollToBottom, preservedScrollY, false);
-    }
-
-    private void showConversationDialog(final Conversation conversation,
-                                        String preservedText,
-                                        final boolean focusReply,
-                                        final boolean scrollToBottom,
-                                        final int preservedScrollY,
-                                        final boolean smoothScrollToBottom) {
         if (openConversationKey == null) {
             if (searchInput != null) {
                 savedSearchQuery = searchInput.getText().toString();
@@ -6516,8 +6514,7 @@ public class MainActivity extends Activity {
                 if (refreshed.get(i).key.equals(conversation.key)) {
                     showConversationDialog(refreshed.get(i),
                             preservedText, focusReply,
-                            scrollToBottom, preservedScrollY,
-                            smoothScrollToBottom);
+                            scrollToBottom, preservedScrollY);
                     return;
                 }
             }
@@ -6777,25 +6774,12 @@ public class MainActivity extends Activity {
         bubbleScroll.post(new Runnable() {
             @Override
             public void run() {
-                if (scrollToBottom && smoothScrollToBottom) {
-                    // Partir de la position visible puis glisser
-                    // doucement vers le dernier message, en bas.
-                    bubbleScroll.scrollTo(0, preservedScrollY);
-                    bubbleScroll.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            int bottom = bubbleScroll.getChildCount() == 0
-                                    ? 0 : Math.max(0,
-                                            bubbleScroll.getChildAt(0)
-                                                    .getHeight()
-                                                    - bubbleScroll
-                                                            .getHeight());
-                            bubbleScroll.smoothScrollTo(0, bottom);
-                        }
-                    });
-                } else if (scrollToBottom) {
+                if (scrollToBottom) {
+                    // Ouverture, ou déjà en bas : bas direct,
+                    // sans animation de défilement.
                     bubbleScroll.fullScroll(View.FOCUS_DOWN);
                 } else {
+                    // Lecture plus haut : position inchangée.
                     bubbleScroll.scrollTo(0, preservedScrollY);
                 }
             }
@@ -6959,12 +6943,9 @@ public class MainActivity extends Activity {
                                     .equals(conversation.key)) {
                                 showConversationDialog(
                                         updatedPending.get(i),
-                                        "", true, true,
-                                        conversationBubbleScroll == null
-                                                ? 0
-                                                : conversationBubbleScroll
-                                                        .getScrollY(),
-                                        true);
+                                        "", true,
+                                        conversationWasAtBottom(),
+                                        conversationScrollY());
                                 break;
                             }
                         }
@@ -6993,12 +6974,9 @@ public class MainActivity extends Activity {
                                 // Focus et clavier conservés pour
                                 // enchaîner les réponses.
                                 showConversationDialog(updated.get(i),
-                                        "", true, true,
-                                        conversationBubbleScroll == null
-                                                ? 0
-                                                : conversationBubbleScroll
-                                                        .getScrollY(),
-                                        true);
+                                        "", true,
+                                        conversationWasAtBottom(),
+                                        conversationScrollY());
                                 break;
                             }
                         }
@@ -7044,12 +7022,9 @@ public class MainActivity extends Activity {
                                             conversation.key)) {
                                         showConversationDialog(
                                                 updated.get(i), "",
-                                                true, true,
-                                                conversationBubbleScroll == null
-                                                        ? 0
-                                                        : conversationBubbleScroll
-                                                                .getScrollY(),
-                                                true);
+                                                true,
+                                                conversationWasAtBottom(),
+                                                conversationScrollY());
                                         break;
                                     }
                                 }

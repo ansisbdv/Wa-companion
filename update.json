@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.5/WA-Companion.apk",
-  "notes": "Défilement doux automatique vers le bas quand tu envoies ou reçois un message dans une conversation ouverte. Première lettre du message automatiquement en majuscule. Base stable 2.3, conversations et apprentissage WA-Bot conservés.",
-  "versionCode": 16,
-  "versionName": "2.5"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.6/WA-Companion.apk",
+  "notes": "Conversation normale : quand tu envoies ou reçois un message, la conversation reste à sa place. Si tu es déjà tout en bas, tu restes en bas pour voir le nouveau message. Première lettre du message automatiquement en majuscule. Conversations et apprentissage WA-Bot conservés.",
+  "versionCode": 17,
+  "versionName": "2.6"
 }
