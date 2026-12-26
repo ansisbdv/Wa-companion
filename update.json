@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.4/WA-Companion.apk",
-  "notes": "WA-Bot grand cerveau : modèle de langage local ordre 2 et 3 adapté de Claude, corpus élargi filtré, mémoire des goûts/projets/humeur avec corrections et oublis, 81 sujets de conversation, calculs avec parenthèses, pourcentages et conversions, intentions WA Companion reconnues localement, conseils basés sur tes vraies données et confirmations chiffrées. Ton apprentissage niveau enfant et tes conversations sont conservés. Les prochaines mises à jour liront directement la dernière release GitHub.",
-  "versionCode": 15,
-  "versionName": "2.4"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.5/WA-Companion.apk",
+  "notes": "Défilement doux automatique vers le bas quand tu envoies ou reçois un message dans une conversation ouverte. Première lettre du message automatiquement en majuscule. Base stable 2.3, conversations et apprentissage WA-Bot conservés.",
+  "versionCode": 16,
+  "versionName": "2.5"
 }
