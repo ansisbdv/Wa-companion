@@ -1,6 +1,6 @@
 {
-  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.6/WA-Companion.apk",
-  "notes": "Conversation normale : quand tu envoies ou reçois un message, la conversation reste à sa place. Si tu es déjà tout en bas, tu restes en bas pour voir le nouveau message. Première lettre du message automatiquement en majuscule. Conversations et apprentissage WA-Bot conservés.",
-  "versionCode": 17,
-  "versionName": "2.6"
+  "apkUrl": "https://github.com/ansisbdv/Wa-companion/releases/download/v2.7/WA-Companion.apk",
+  "notes": "Fini le saut de la conversation quand tu envoies un message : elle reste verrouillée en bas, sans remonter vers les anciens messages. Si tu lis plus haut, ta position est conservée. Majuscule automatique au début de chaque phrase. Conversations et apprentissage WA-Bot conservés.",
+  "versionCode": 18,
+  "versionName": "2.7"
 }

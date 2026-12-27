@@ -37,6 +37,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
@@ -165,6 +166,9 @@ public class MainActivity extends Activity {
     private String botDraftText = "";
     private boolean botFocusInput = false;
     private ScrollView conversationBubbleScroll;
+    // Décalage à ajouter à la position préservée quand on
+    // charge des messages plus anciens au-dessus (2.7).
+    private int conversationScrollExtraOffset = 0;
     // Écran « Nouvelle conversation » (1.7) : démarrer un échange
     // via WhatsApp, sans attendre une notification entrante.
     private boolean newConversationOpen = false;
@@ -477,6 +481,95 @@ public class MainActivity extends Activity {
         int visibleBottom = conversationBubbleScroll.getScrollY()
                 + conversationBubbleScroll.getHeight();
         return contentHeight - visibleBottom < dp(80);
+    }
+
+    // 2.7 : un ScrollView tout neuf démarre à 0 (en haut).
+    // Sans précaution, la reconstruction après un envoi ou une
+    // réception montre d'abord les anciens messages, puis le
+    // post() redescend en bas : c'est le saut parasite.
+    // On garde donc les bulles invisibles jusqu'au premier
+    // layout, on applique la position, puis on révèle.
+    // L'ancrage reste actif brièvement pour absorber le
+    // redimensionnement du clavier, et s'annule dès que
+    // Vioue touche la liste pour défiler lui-même.
+    private void anchorConversationScroll(
+            final ScrollView scroll,
+            final boolean scrollToBottom,
+            final int preservedScrollY) {
+        conversationScrollExtraOffset = 0;
+        final boolean[] anchorActive = new boolean[]{true};
+        final Runnable applyPosition = new Runnable() {
+            @Override
+            public void run() {
+                if (scroll.getChildCount() == 0) {
+                    return;
+                }
+                int contentHeight =
+                        scroll.getChildAt(0).getHeight();
+                int maxScrollY = Math.max(0,
+                        contentHeight - scroll.getHeight());
+                int targetY = scrollToBottom
+                        ? maxScrollY
+                        : Math.max(0, Math.min(
+                                preservedScrollY
+                                        + conversationScrollExtraOffset,
+                                maxScrollY));
+                if (scroll.getScrollY() != targetY) {
+                    scroll.scrollTo(0, targetY);
+                }
+            }
+        };
+        scroll.getViewTreeObserver().addOnGlobalLayoutListener(
+                new ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        scroll.getViewTreeObserver()
+                                .removeOnGlobalLayoutListener(this);
+                        applyPosition.run();
+                        scroll.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyPosition.run();
+                                scroll.setVisibility(View.VISIBLE);
+                            }
+                        });
+                    }
+                });
+        scroll.addOnLayoutChangeListener(
+                new View.OnLayoutChangeListener() {
+                    @Override
+                    public void onLayoutChange(View v, int left,
+                            int top, int right, int bottom,
+                            int oldLeft, int oldTop,
+                            int oldRight, int oldBottom) {
+                        if (anchorActive[0]
+                                && (bottom - top)
+                                        != (oldBottom - oldTop)) {
+                            scroll.post(applyPosition);
+                        }
+                    }
+                });
+        scroll.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                    anchorActive[0] = false;
+                }
+                return false;
+            }
+        });
+        // Filet de sécurité : ne jamais laisser les bulles
+        // invisibles, et relâcher l'ancrage après le clavier.
+        scroll.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                anchorActive[0] = false;
+                if (scroll.getVisibility() != View.VISIBLE) {
+                    applyPosition.run();
+                    scroll.setVisibility(View.VISIBLE);
+                }
+            }
+        }, 1500L);
     }
 
     // Nouveau message pendant que la conversation est ouverte :
@@ -6630,19 +6723,31 @@ public class MainActivity extends Activity {
                                 conversationBubbleScroll;
                         final int baseY = oldScrollY;
                         final int baseHeight = oldHeight;
-                        scrollNow.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                int newHeight =
-                                        scrollNow.getChildCount() == 0
-                                                ? baseHeight
-                                                : scrollNow.getChildAt(0)
-                                                        .getHeight();
-                                scrollNow.scrollTo(0, baseY
-                                        + Math.max(0,
-                                                newHeight - baseHeight));
-                            }
-                        });
+                        // Même passage de layout que l'ancrage
+                        // 2.7, avant révélation des bulles :
+                        // la position visuelle ne bouge pas.
+                        scrollNow.getViewTreeObserver()
+                                .addOnGlobalLayoutListener(
+                                new ViewTreeObserver
+                                        .OnGlobalLayoutListener() {
+                                    @Override
+                                    public void onGlobalLayout() {
+                                        scrollNow.getViewTreeObserver()
+                                                .removeOnGlobalLayoutListener(
+                                                        this);
+                                        int newHeight =
+                                                scrollNow.getChildCount() == 0
+                                                        ? baseHeight
+                                                        : scrollNow
+                                                                .getChildAt(0)
+                                                                .getHeight();
+                                        conversationScrollExtraOffset =
+                                                Math.max(0, newHeight
+                                                        - baseHeight);
+                                        scrollNow.scrollTo(0, baseY
+                                                + conversationScrollExtraOffset);
+                                    }
+                                });
                     }
                 }
             });
@@ -6766,24 +6871,16 @@ public class MainActivity extends Activity {
 
         final ScrollView bubbleScroll = new ScrollView(this);
         conversationBubbleScroll = bubbleScroll;
+        // Invisible jusqu'à la position appliquée (2.7) :
+        // aucun passage visible par le haut de l'historique.
+        bubbleScroll.setVisibility(View.INVISIBLE);
         bubbleScroll.addView(bubbles);
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         scrollLp.bottomMargin = dp(12);
         container.addView(bubbleScroll, scrollLp);
-        bubbleScroll.post(new Runnable() {
-            @Override
-            public void run() {
-                if (scrollToBottom) {
-                    // Ouverture, ou déjà en bas : bas direct,
-                    // sans animation de défilement.
-                    bubbleScroll.fullScroll(View.FOCUS_DOWN);
-                } else {
-                    // Lecture plus haut : position inchangée.
-                    bubbleScroll.scrollTo(0, preservedScrollY);
-                }
-            }
-        });
+        anchorConversationScroll(bubbleScroll, scrollToBottom,
+                preservedScrollY);
 
         {
             HorizontalScrollView templatesScroll = new HorizontalScrollView(this);
@@ -6835,34 +6932,57 @@ public class MainActivity extends Activity {
                             || s == null || s.length() == 0) {
                         return;
                     }
-                    int index = 0;
-                    while (index < s.length()
-                            && Character.isWhitespace(s.charAt(index))) {
-                        index++;
-                    }
-                    if (index >= s.length()) {
-                        return;
-                    }
-                    char first = s.charAt(index);
-                    char upper = Character.toUpperCase(first);
-                    if (!Character.isLetter(first) || first == upper) {
-                        return;
-                    }
+                    // 2.7 : majuscule au début de chaque phrase,
+                    // pas seulement du message. Début = texte,
+                    // retour à la ligne, ou après . ! ? …
+                    // suivi d'un espace. Remplacements de même
+                    // longueur : curseur et brouillon intacts.
                     int selectionStart = replyField.getSelectionStart();
                     int selectionEnd = replyField.getSelectionEnd();
+                    boolean sentenceStart = true;
+                    boolean changed = false;
                     capitalizingFirstLetter[0] = true;
                     try {
-                        s.replace(index, index + 1,
-                                String.valueOf(upper));
+                        for (int i = 0; i < s.length(); i++) {
+                            char c = s.charAt(i);
+                            if (sentenceStart
+                                    && Character.isLetter(c)) {
+                                char upper =
+                                        Character.toUpperCase(c);
+                                if (c != upper) {
+                                    s.replace(i, i + 1,
+                                            String.valueOf(upper));
+                                    changed = true;
+                                }
+                                sentenceStart = false;
+                            } else if (c == '\n') {
+                                sentenceStart = true;
+                            } else if (c == '.' || c == '!'
+                                    || c == '?' || c == '…') {
+                                // Pas de majuscule forcée dans
+                                // 3.14 ou un nom de domaine :
+                                // il faut un espace après, ou
+                                // la fin du texte.
+                                sentenceStart = i + 1 >= s.length()
+                                        || Character.isWhitespace(
+                                                s.charAt(i + 1));
+                            } else if (!Character.isWhitespace(c)
+                                    && c != '"' && c != '«'
+                                    && c != '(' && c != '\'') {
+                                sentenceStart = false;
+                            }
+                        }
                     } finally {
                         capitalizingFirstLetter[0] = false;
                     }
-                    int length = s.length();
-                    int safeStart = Math.max(0,
-                            Math.min(selectionStart, length));
-                    int safeEnd = Math.max(safeStart,
-                            Math.min(selectionEnd, length));
-                    replyField.setSelection(safeStart, safeEnd);
+                    if (changed) {
+                        int length = s.length();
+                        int safeStart = Math.max(0,
+                                Math.min(selectionStart, length));
+                        int safeEnd = Math.max(safeStart,
+                                Math.min(selectionEnd, length));
+                        replyField.setSelection(safeStart, safeEnd);
+                    }
                 }
             });
 
